@@ -246,7 +246,7 @@ fn scalar_f32(value: f32) -> UniquePtr<MlxArray> {
 }
 
 /// Gather `hidden[b, index[b], :]` for a `[B, 1]` int32 index array.
-fn gather_rows(hidden: &MlxArray, index: &MlxArray) -> UniquePtr<MlxArray> {
+pub(crate) fn gather_rows(hidden: &MlxArray, index: &MlxArray) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(hidden);
     let (b, d) = (shape[0], shape[2]);
     let index = mlxcel_core::reshape(index, &[b, 1, 1]);

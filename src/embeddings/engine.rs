@@ -115,6 +115,8 @@ pub struct EmbedReply {
 pub struct EmbeddingEngine {
     loaded: LoadedEmbeddingModel,
     batch_size: usize,
+    qwen3_embedding_prefill: bool,
+    direct_pool: bool,
 }
 
 impl EmbeddingEngine {
@@ -123,7 +125,21 @@ impl EmbeddingEngine {
         Self {
             loaded,
             batch_size: batch_size.max(1),
+            qwen3_embedding_prefill: false,
+            direct_pool: false,
         }
+    }
+
+    /// Use cache-free causal prefill for Qwen3 right-padded last-token embeddings.
+    #[must_use]
+    pub fn with_qwen3_embedding_prefill(mut self) -> Self {
+        self.qwen3_embedding_prefill = true;
+        self
+    }
+
+    pub fn with_qwen3_direct_pool(mut self) -> Self {
+        self.direct_pool = true;
+        self
     }
 
     /// The pooling this checkpoint resolved, for `/props` (#1452).
@@ -370,9 +386,16 @@ impl EmbeddingEngine {
             token_type_ids: token_type_ids.as_deref(),
             images,
         };
-        let output = self.loaded.model.embed(&embed_batch).map_err(|e| {
-            EmbeddingEngineError::Internal(format!("embedding forward failed: {e}"))
-        })?;
+        // run_rows uses EncodedBatch::from_rows, which right-pads every row.
+        let output = if self.qwen3_embedding_prefill && !batch.token_counts.contains(&0) {
+            self.loaded.model.embed_right_padded(
+                &embed_batch,
+                self.direct_pool.then_some(&batch.token_counts),
+            )
+        } else {
+            self.loaded.model.embed(&embed_batch)
+        }
+        .map_err(|e| EmbeddingEngineError::Internal(format!("embedding forward failed: {e}")))?;
         self.postprocess(output, &batch.token_counts, post)
     }
 

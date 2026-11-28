@@ -266,6 +266,55 @@ fn last_token_pool_uses_appended_eos() {
 }
 
 #[test]
+fn right_padded_prefill_matches_masked_cached_embeddings() {
+    let _guard = mlx_test_guard();
+    let args = tiny_args(3);
+    let model = build(&args, &tiny_weights(&args)).unwrap();
+
+    // Include a decode-width batch and real prefixes on both sides of the
+    // short-sequence SDPA boundary. Zero is also a real ID in each prefix.
+    for lengths in [&[1, 1][..], &[1, 8][..], &[1, 8, 9, 17][..]] {
+        let width = *lengths.iter().max().unwrap();
+        for pad_id in [0, 29] {
+            let mut ids = Vec::new();
+            let mut mask = Vec::new();
+            for &len in lengths {
+                ids.extend(ramp(len));
+                ids.extend(std::iter::repeat_n(pad_id, width - len));
+                mask.extend(std::iter::repeat_n(1, len));
+                mask.extend(std::iter::repeat_n(0, width - len));
+            }
+            let ids = ids_array(&ids, lengths.len() as i32, width as i32);
+            let mask = ids_array(&mask, lengths.len() as i32, width as i32);
+            let batch = EmbeddingBatch {
+                input_ids: &ids,
+                attention_mask: &mask,
+                token_type_ids: None,
+                images: None,
+            };
+            let reference = to_vec(&model.embed(&batch).unwrap().embeddings);
+            let candidate = to_vec(&model.embed_right_padded(&batch, None).unwrap().embeddings);
+            let direct = to_vec(
+                &model
+                    .embed_right_padded(&batch, Some(lengths))
+                    .unwrap()
+                    .embeddings,
+            );
+            assert!(
+                candidate
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(direct.iter().map(|x| x.to_bits()))
+            );
+            assert_eq!(candidate.len(), lengths.len() * HIDDEN);
+            assert_eq!(candidate.len(), reference.len());
+            assert!(candidate.iter().chain(&reference).all(|v| v.is_finite()));
+            assert!(max_abs_diff(&reference, &candidate) < 1e-4);
+        }
+    }
+}
+
+#[test]
 fn instruction_wraps_only_when_supplied() {
     let _guard = mlx_test_guard();
     let args = tiny_args(1);

@@ -163,6 +163,11 @@ pub struct Attention {
     pub rope_mscale: f32,
 }
 
+enum AttentionMode<'a> {
+    Cached(&'a mut KVCache, Option<&'a MlxArray>),
+    CausalPrefill,
+}
+
 impl Attention {
     /// The Qwen3 fused Q/K-norm launcher accepts a linear position scale, but
     /// it cannot accept a precomputed frequency table.
@@ -292,10 +297,17 @@ impl Attention {
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_with_mode(x, AttentionMode::Cached(cache, mask))
+    }
+
+    fn forward_with_mode(&self, x: &MlxArray, mode: AttentionMode<'_>) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
         let l = shape[1];
-        let offset = cache.offset;
+        let offset = match &mode {
+            AttentionMode::Cached(cache, _) => cache.offset,
+            AttentionMode::CausalPrefill => 0,
+        };
 
         // On decode (l == 1) collapse the QKV projection, split, Q/K RMSNorm and
         // RoPE into one fused C++ kernel to cut per-token op count (#326). The
@@ -352,7 +364,12 @@ impl Attention {
         // behind it (the pooled paged entry at a single unmasked token, the
         // Turbo dequant-first variants, or fused SDPA). Prefill (l > 1) and
         // masked steps never take the paged single-token kernel.
-        let attn_out = cache.attend(&q, k, v, self.scale, mask);
+        let attn_out = match mode {
+            AttentionMode::Cached(cache, mask) => cache.attend(&q, k, v, self.scale, mask),
+            AttentionMode::CausalPrefill => {
+                mlxcel_core::fast_scaled_dot_product_attention_causal(&q, &k, &v, self.scale)
+            }
+        };
 
         // Transpose back and reshape
         let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
@@ -439,26 +456,69 @@ impl Attention {
 
 // MLP (SwiGLU).
 pub struct MLP {
-    pub gate_proj: UnifiedLinear,
-    pub up_proj: UnifiedLinear,
+    inputs: MlpInputs,
     pub down_proj: UnifiedLinear,
 }
 
+enum MlpInputs {
+    Separate {
+        gate: UnifiedLinear,
+        up: UnifiedLinear,
+    },
+    Packed {
+        projection: mlxcel_core::layers::Linear,
+        width: i32,
+    },
+}
+
 impl MLP {
+    pub(super) fn pack_embedding_inputs(&mut self) -> anyhow::Result<()> {
+        let MlpInputs::Separate { gate, up } = &self.inputs else {
+            return Ok(());
+        };
+        let (Some(gate), Some(up)) = (gate.regular_weight(), up.regular_weight()) else {
+            anyhow::bail!("packed embedding MLP requires dense projections");
+        };
+        let shape = mlxcel_core::array_shape(&gate.weight);
+        anyhow::ensure!(
+            shape.len() == 2
+                && shape == mlxcel_core::array_shape(&up.weight)
+                && gate.bias.is_none()
+                && up.bias.is_none(),
+            "expected matching bias-free gate/up weights"
+        );
+        let weight = mlxcel_core::utils::concatenate(&gate.weight, &up.weight, 0);
+        // Evaluate each layer before dropping its old weights to bound transient memory.
+        mlxcel_core::try_eval(&weight)?;
+        self.inputs = MlpInputs::Packed {
+            projection: mlxcel_core::layers::Linear::new(weight, None),
+            width: shape[0],
+        };
+        Ok(())
+    }
+
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        let (gate_proj, up_proj) = match &self.inputs {
+            MlpInputs::Separate { gate, up } => (gate, up),
+            MlpInputs::Packed { projection, width } => {
+                let both = projection.forward(x);
+                let gate = mlxcel_core::utils::slice_axis(&both, -1, 0, *width);
+                let up = mlxcel_core::utils::slice_axis(&both, -1, *width, -1);
+                return self
+                    .down_proj
+                    .forward(&mlxcel_core::compiled_swiglu_activation(&gate, &up));
+            }
+        };
         // Non-quantized path: fused compiled FP MLP (single compiled graph)
-        if let Some(result) = mlxcel_core::layers::compiled_swiglu_mlp_fp16(
-            x,
-            &self.gate_proj,
-            &self.up_proj,
-            &self.down_proj,
-        ) {
+        if let Some(result) =
+            mlxcel_core::layers::compiled_swiglu_mlp_fp16(x, gate_proj, up_proj, &self.down_proj)
+        {
             return result;
         }
 
         // Quantized path: separate projections + compiled SwiGLU activation
-        let gate = self.gate_proj.forward(x);
-        let up = self.up_proj.forward(x);
+        let gate = gate_proj.forward(x);
+        let up = up_proj.forward(x);
         let activated = mlxcel_core::compiled_swiglu_activation(&gate, &up);
         self.down_proj.forward(&activated)
     }
@@ -487,8 +547,10 @@ impl MLP {
         )?;
 
         Ok(Self {
-            gate_proj,
-            up_proj,
+            inputs: MlpInputs::Separate {
+                gate: gate_proj,
+                up: up_proj,
+            },
             down_proj,
         })
     }
@@ -509,9 +571,13 @@ impl TransformerBlock {
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_with_mode(x, AttentionMode::Cached(cache, mask))
+    }
+
+    fn forward_with_mode(&self, x: &MlxArray, mode: AttentionMode<'_>) -> UniquePtr<MlxArray> {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
-        let attn_out = self.self_attn.forward(&normed, cache, mask);
+        let attn_out = self.self_attn.forward_with_mode(&normed, mode);
         let h = mlxcel_core::add(x, &attn_out);
 
         // Pre-norm FFN
@@ -658,6 +724,17 @@ impl Qwen3Model {
         }
 
         // Final norm
+        self.norm.forward(&h)
+    }
+
+    /// Full-sequence causal embedding prefill with RoPE positions starting at zero.
+    /// With right padding, only hidden states in the real prefix may be consumed.
+    pub(super) fn forward_embedding_prefill(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
+        let mut h = self.embed_tokens.forward(input_ids);
+        for (i, layer) in self.layers.iter().enumerate() {
+            h = layer.forward_with_mode(&h, AttentionMode::CausalPrefill);
+            pipeline_hint(&h, i, self.layers.len());
+        }
         self.norm.forward(&h)
     }
 

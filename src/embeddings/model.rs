@@ -74,6 +74,20 @@ pub trait EmbeddingModel {
     /// Run the forward pass on one padded micro-batch.
     fn embed(&self, batch: &EmbeddingBatch) -> Result<EmbeddingOutput>;
 
+    /// Pack the gate and up projections of a dense embedding MLP.
+    fn pack_embedding_mlp(&mut self) -> Result<()> {
+        anyhow::bail!("packed MLP is only supported by the Qwen3 embedder")
+    }
+
+    /// Every row has a nonempty real prefix. Optional lengths identify those prefixes.
+    fn embed_right_padded(
+        &self,
+        batch: &EmbeddingBatch,
+        _lengths: Option<&[usize]>,
+    ) -> Result<EmbeddingOutput> {
+        self.embed(batch)
+    }
+
     /// Pooling the family applies when the checkpoint ships no
     /// `1_Pooling/config.json`. Families resolve the effective mode at load
     /// time through [`super::pooling::resolve_pooling_mode`].
