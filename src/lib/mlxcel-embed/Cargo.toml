@@ -1,0 +1,40 @@
+[package]
+name = "mlxcel-embed"
+version = "0.9.0-beta.2"
+edition = "2024"
+description = "Qwen3-Embedding inference only: a slim slice of the mlxcel crate"
+license = "Apache-2.0"
+
+# Every module here is a verbatim copy of its counterpart in the root `mlxcel`
+# crate with the code Qwen3-Embedding does not reach deleted. Numerics
+# (forward pass, pooling, normalization, bf16 -> f16 policy, tokenizer
+# loading, padding) must stay bit-identical to the root crate: change them
+# there first and re-copy, never here alone.
+
+[lib]
+crate-type = ["lib"]
+
+[features]
+default = []
+metal = ["mlxcel-core/metal"]
+accelerate = ["mlxcel-core/accelerate"]
+cuda = ["mlxcel-core/cuda"]
+rocm = ["mlxcel-core/rocm"]
+
+[dependencies]
+mlxcel-core = { path = "../mlxcel-core", default-features = false }
+anyhow = "1.0.100"
+thiserror = "2.0.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig", "progressbar"] }
+tracing = "0.1"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+# `execution/runtime.rs` is copied verbatim and still tests the root crate's
+# `xla-backend` feature, which this crate does not have (always false here).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("xla-backend"))'] }

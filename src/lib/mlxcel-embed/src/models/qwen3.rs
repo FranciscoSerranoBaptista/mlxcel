@@ -1,0 +1,779 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Qwen3 model implementation using mlxcel-core
+//!
+//! Key differences from Llama:
+//! - Q/K normalization (RMSNorm after projection, before RoPE)
+//! - Explicit head_dim in config
+
+use mlxcel_core::layers::{FusedQKVLinear, KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::utils::pipeline_hint;
+use mlxcel_core::weights::WeightMap;
+use mlxcel_core::{MlxArray, UniquePtr};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::models::rope_utils::{
+    RopeScalingKind, RopeScalingSpec, deserialize_lifting_rope_parameters,
+};
+
+// Configuration.
+//
+// `remote = "Self"` turns the derive into the inherent `ModelArgs::deserialize`
+// used by the hand-written `Deserialize` impl below, which first lifts a
+// transformers 5 `rope_parameters` block into the flat keys (#2384).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(remote = "Self")]
+pub struct ModelArgs {
+    pub model_type: String,
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub intermediate_size: usize,
+    pub num_attention_heads: usize,
+    pub rms_norm_eps: f32,
+    pub vocab_size: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+
+    #[serde(default)]
+    pub max_position_embeddings: Option<usize>,
+
+    #[serde(default = "default_rope_theta")]
+    pub rope_theta: f32,
+
+    #[serde(default)]
+    pub rope_scaling: Option<HashMap<String, serde_json::Value>>,
+
+    /// Checkpoint name used only to key and label RoPE fallback diagnostics.
+    #[serde(skip)]
+    pub checkpoint_label: Option<String>,
+
+    #[serde(default = "default_tie_word_embeddings")]
+    pub tie_word_embeddings: bool,
+
+    #[serde(default)]
+    pub quantization: Option<Quantization>,
+
+    /// ModelOpt `quantization_config`, read only to recover the NVFP4 group
+    /// size when no mlx-lm `quantization` block exists (issue #2444).
+    #[serde(default)]
+    pub quantization_config: Option<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for ModelArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_lifting_rope_parameters(deserializer, ModelArgs::deserialize)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Quantization {
+    pub group_size: i32,
+    pub bits: i32,
+}
+
+fn default_rope_theta() -> f32 {
+    10000.0
+}
+
+fn default_tie_word_embeddings() -> bool {
+    true
+}
+
+impl ModelArgs {
+    pub fn group_size(&self) -> i32 {
+        self.quantization
+            .as_ref()
+            .map(|q| q.group_size)
+            .or_else(|| {
+                crate::models::sanitize::modelopt_nvfp4_group_size(
+                    self.quantization_config.as_ref(),
+                )
+            })
+            .unwrap_or(64)
+    }
+
+    pub fn bits(&self) -> i32 {
+        self.quantization.as_ref().map(|q| q.bits).unwrap_or(4)
+    }
+
+    pub fn set_checkpoint_label(&mut self, model_dir: &Path) {
+        self.checkpoint_label = model_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty());
+    }
+
+    pub fn model_label(&self) -> &str {
+        self.checkpoint_label.as_deref().unwrap_or(&self.model_type)
+    }
+
+    /// Resolve `rope_scaling` for Qwen3 attention.
+    ///
+    /// Unsupported or malformed schemes warn and keep the unscaled table rather
+    /// than failing the load because MiniCPM-o parses arbitrary full configs
+    /// into this args type through `loading/vlm_special.rs`.
+    pub fn rope_scaling_kind(&self) -> RopeScalingKind {
+        let spec = self
+            .rope_scaling
+            .as_ref()
+            .map(|block| RopeScalingSpec::from_lookup(|key| block.get(key)));
+        RopeScalingKind::resolve(
+            spec.as_ref(),
+            self.head_dim,
+            self.rope_theta,
+            self.max_position_embeddings.map(|n| n as f32),
+            self.model_label(),
+        )
+    }
+}
+
+// Attention with Q/K Normalization.
+pub struct Attention {
+    /// Fused QKV projection: Q, K, V weights concatenated along output dim.
+    pub qkv_proj: FusedQKVLinear,
+    pub o_proj: UnifiedLinear,
+    pub q_norm: RMSNorm, // Q normalization
+    pub k_norm: RMSNorm, // K normalization
+    pub num_heads: i32,
+    pub num_kv_heads: i32,
+    pub head_dim: i32,
+    pub scale: f32,
+    pub rope_dims: i32,
+    pub rope_base: f32,
+    pub rope_scale: f32,
+    pub rope_freqs: Option<UniquePtr<MlxArray>>,
+    /// YaRN attention-magnitude multiplier applied to Q and K before the
+    /// rotation (#1472). `1.0` (a skipped multiply) for every other scheme.
+    pub rope_mscale: f32,
+}
+
+enum AttentionMode<'a> {
+    Cached(&'a mut KVCache, Option<&'a MlxArray>),
+    CausalPrefill,
+}
+
+impl Attention {
+    /// The Qwen3 fused Q/K-norm launcher accepts a linear position scale, but
+    /// it cannot accept a precomputed frequency table.
+    fn fused_qk_norm_launcher_usable(&self) -> bool {
+        self.rope_freqs.is_none()
+    }
+
+    fn apply_rope(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offset: i32,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        match self.rope_freqs.as_ref() {
+            Some(freqs) => {
+                // YaRN magnitude correction (#1472): Q and K scale by
+                // `rope_mscale` before the rotation so scores carry mscale^2.
+                // At 1.0 the multiply is skipped and the graph is unchanged.
+                let (q_scaled, k_scaled);
+                let (q, k): (&MlxArray, &MlxArray) = if self.rope_mscale != 1.0 {
+                    q_scaled = mlxcel_core::multiply_scalar(q, self.rope_mscale);
+                    k_scaled = mlxcel_core::multiply_scalar(k, self.rope_mscale);
+                    (&q_scaled, &k_scaled)
+                } else {
+                    (q, k)
+                };
+                (
+                    mlxcel_core::fast_rope_with_freqs(
+                        q,
+                        self.rope_dims,
+                        false,
+                        self.rope_scale,
+                        offset,
+                        freqs,
+                    ),
+                    mlxcel_core::fast_rope_with_freqs(
+                        k,
+                        self.rope_dims,
+                        false,
+                        self.rope_scale,
+                        offset,
+                        freqs,
+                    ),
+                )
+            }
+            None => (
+                mlxcel_core::fast_rope(
+                    q,
+                    self.rope_dims,
+                    false,
+                    self.rope_base,
+                    self.rope_scale,
+                    offset,
+                ),
+                mlxcel_core::fast_rope(
+                    k,
+                    self.rope_dims,
+                    false,
+                    self.rope_base,
+                    self.rope_scale,
+                    offset,
+                ),
+            ),
+        }
+    }
+
+    pub fn forward(
+        &self,
+        x: &MlxArray,
+        cache: &mut KVCache,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_with_mode(x, AttentionMode::Cached(cache, mask))
+    }
+
+    fn forward_with_mode(&self, x: &MlxArray, mode: AttentionMode<'_>) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(x);
+        let b = shape[0];
+        let l = shape[1];
+        let offset = match &mode {
+            AttentionMode::Cached(cache, _) => cache.offset,
+            AttentionMode::CausalPrefill => 0,
+        };
+
+        // On decode (l == 1) collapse the QKV projection, split, Q/K RMSNorm and
+        // RoPE into one fused C++ kernel to cut per-token op count (#326). The
+        // norm reduces over head_dim, which the head transpose leaves untouched,
+        // so the fused result matches the graph path below. Prefill (l > 1),
+        // non-quantized weights (the kernel returns None), and
+        // MLXCEL_FUSED_QK_NORM=0 all take the graph path. Frequency-table
+        // rope_scaling schemes also take the graph path because this launcher
+        // can consume a linear scale but not a table.
+        let fused = if l == 1
+            && mlxcel_core::layers::fused_qk_norm_enabled()
+            && self.fused_qk_norm_launcher_usable()
+        {
+            self.qkv_proj.forward_split_norm_rope_quantized(
+                x,
+                &self.q_norm,
+                &self.k_norm,
+                self.rope_dims,
+                self.rope_base,
+                self.rope_scale,
+                offset,
+            )
+        } else {
+            None
+        };
+
+        let (q, k, v) = if let Some((q, k, v)) = fused {
+            (q, k, v)
+        } else {
+            // Fused QKV projection: single matmul → split into Q, K, V
+            let (q, k, v) = self.qkv_proj.forward(x);
+
+            // Reshape to [batch, seq_len, n_heads, head_dim]
+            let q = mlxcel_core::reshape(&q, &[b, l, self.num_heads, self.head_dim]);
+            let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
+            let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
+
+            // Apply Q/K normalization BEFORE transpose
+            let q = self.q_norm.forward(&q);
+            let k = self.k_norm.forward(&k);
+
+            // Transpose to [batch, n_heads, seq_len, head_dim]
+            let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
+            let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
+            let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
+
+            // Apply RoPE AFTER normalization
+            let (q, k) = self.apply_rope(&q, &k, offset);
+            (q, k, v)
+        };
+
+        // Attention dispatch is a property of the cache (#2171, ADR 0008): the
+        // cache appends this step's K/V and picks the kernel from the storage
+        // behind it (the pooled paged entry at a single unmasked token, the
+        // Turbo dequant-first variants, or fused SDPA). Prefill (l > 1) and
+        // masked steps never take the paged single-token kernel.
+        let attn_out = match mode {
+            AttentionMode::Cached(cache, mask) => cache.attend(&q, k, v, self.scale, mask),
+            AttentionMode::CausalPrefill => {
+                mlxcel_core::fast_scaled_dot_product_attention_causal(&q, &k, &v, self.scale)
+            }
+        };
+
+        // Transpose back and reshape
+        let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
+        let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
+
+        // Output projection
+        self.o_proj.forward(&attn_out)
+    }
+
+    pub fn from_weights(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        Self::from_weights_with_rope(weights, args, prefix, &args.rope_scaling_kind())
+    }
+
+    pub fn from_weights_with_rope(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        prefix: &str,
+        rope: &RopeScalingKind,
+    ) -> Result<Self, String> {
+        let group_size = args.group_size();
+        let bits = args.bits();
+
+        let o_proj =
+            UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), group_size, bits)?;
+
+        // Load Q/K normalization weights
+        let q_norm_weight = get_weight_copy(weights, &format!("{}.q_norm.weight", prefix))?;
+        let k_norm_weight = get_weight_copy(weights, &format!("{}.k_norm.weight", prefix))?;
+
+        let head_dim = args.head_dim as i32;
+        let num_heads = args.num_attention_heads as i32;
+        let num_kv_heads = args.num_key_value_heads as i32;
+
+        let rope = rope.duplicate();
+        let rope_scale = rope.scale();
+        let rope_mscale = rope.attn_scale();
+        let rope_freqs = match rope {
+            RopeScalingKind::Llama3 { freqs } | RopeScalingKind::Yarn { freqs, .. } => Some(freqs),
+            _ => None,
+        };
+
+        if let Some(freqs) = rope_freqs.as_ref() {
+            let shape = mlxcel_core::array_shape(freqs);
+            let expected = head_dim / 2;
+            if shape.len() != 1 || shape[0] != expected {
+                return Err(format!(
+                    "{prefix}: rope_scaling frequency table has shape {shape:?}, but this block rotates {head_dim} dims and needs [{expected}]"
+                ));
+            }
+        }
+
+        // Fused QKV: concatenate q/k/v weights into one projection at load time
+        let qkv_proj = FusedQKVLinear::from_weights_separate(
+            weights,
+            prefix,
+            group_size,
+            bits,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        )?;
+
+        Ok(Self {
+            qkv_proj,
+            o_proj,
+            q_norm: RMSNorm::new(q_norm_weight, args.rms_norm_eps),
+            k_norm: RMSNorm::new(k_norm_weight, args.rms_norm_eps),
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            rope_dims: head_dim,
+            rope_base: crate::models::rope_overrides::resolve_base(args.rope_theta),
+            rope_scale,
+            rope_freqs,
+            rope_mscale,
+        })
+    }
+}
+
+// MLP (SwiGLU).
+pub struct MLP {
+    inputs: MlpInputs,
+    pub down_proj: UnifiedLinear,
+}
+
+enum MlpInputs {
+    Separate {
+        gate: UnifiedLinear,
+        up: UnifiedLinear,
+    },
+    Packed {
+        projection: mlxcel_core::layers::Linear,
+        width: i32,
+    },
+}
+
+/// Push the arrays of one linear layer, dense or quantized.
+fn push_linear_arrays<'a>(out: &mut Vec<&'a MlxArray>, layer: &'a UnifiedLinear) {
+    match layer {
+        UnifiedLinear::Regular(linear) => {
+            out.extend(linear.weight.as_ref());
+            out.extend(linear.bias.as_ref().and_then(|b| b.as_ref()));
+        }
+        UnifiedLinear::Quantized { weight, bias } => {
+            out.extend(weight.weight.as_ref());
+            out.extend(weight.scales.as_ref());
+            out.extend(weight.biases.as_ref().and_then(|b| b.as_ref()));
+            out.extend(bias.as_ref().and_then(|b| b.as_ref()));
+        }
+    }
+}
+
+impl MLP {
+    /// The arrays this MLP reads, packed or separate.
+    pub(super) fn push_weight_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        match &self.inputs {
+            MlpInputs::Separate { gate, up } => {
+                push_linear_arrays(out, gate);
+                push_linear_arrays(out, up);
+            }
+            MlpInputs::Packed { projection, .. } => {
+                out.extend(projection.weight.as_ref());
+                out.extend(projection.bias.as_ref().and_then(|b| b.as_ref()));
+            }
+        }
+        push_linear_arrays(out, &self.down_proj);
+    }
+
+    pub(super) fn pack_embedding_inputs(&mut self) -> anyhow::Result<()> {
+        let MlpInputs::Separate { gate, up } = &self.inputs else {
+            return Ok(());
+        };
+        let (Some(gate), Some(up)) = (gate.regular_weight(), up.regular_weight()) else {
+            anyhow::bail!("packed embedding MLP requires dense projections");
+        };
+        let shape = mlxcel_core::array_shape(&gate.weight);
+        anyhow::ensure!(
+            shape.len() == 2
+                && shape == mlxcel_core::array_shape(&up.weight)
+                && gate.bias.is_none()
+                && up.bias.is_none(),
+            "expected matching bias-free gate/up weights"
+        );
+        let weight = mlxcel_core::utils::concatenate(&gate.weight, &up.weight, 0);
+        // Evaluate each layer before dropping its old weights to bound transient memory.
+        mlxcel_core::try_eval(&weight)?;
+        self.inputs = MlpInputs::Packed {
+            projection: mlxcel_core::layers::Linear::new(weight, None),
+            width: shape[0],
+        };
+        Ok(())
+    }
+
+    pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        let (gate_proj, up_proj) = match &self.inputs {
+            MlpInputs::Separate { gate, up } => (gate, up),
+            MlpInputs::Packed { projection, width } => {
+                let both = projection.forward(x);
+                let gate = mlxcel_core::utils::slice_axis(&both, -1, 0, *width);
+                let up = mlxcel_core::utils::slice_axis(&both, -1, *width, -1);
+                return self
+                    .down_proj
+                    .forward(&mlxcel_core::compiled_swiglu_activation(&gate, &up));
+            }
+        };
+        // Non-quantized path: fused compiled FP MLP (single compiled graph)
+        if let Some(result) =
+            mlxcel_core::layers::compiled_swiglu_mlp_fp16(x, gate_proj, up_proj, &self.down_proj)
+        {
+            return result;
+        }
+
+        // Quantized path: separate projections + compiled SwiGLU activation
+        let gate = gate_proj.forward(x);
+        let up = up_proj.forward(x);
+        let activated = mlxcel_core::compiled_swiglu_activation(&gate, &up);
+        self.down_proj.forward(&activated)
+    }
+
+    pub fn from_weights(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        let group_size = args.group_size();
+        let bits = args.bits();
+
+        let gate_proj = UnifiedLinear::from_weights(
+            weights,
+            &format!("{}.gate_proj", prefix),
+            group_size,
+            bits,
+        )?;
+        let up_proj =
+            UnifiedLinear::from_weights(weights, &format!("{}.up_proj", prefix), group_size, bits)?;
+        let down_proj = UnifiedLinear::from_weights(
+            weights,
+            &format!("{}.down_proj", prefix),
+            group_size,
+            bits,
+        )?;
+
+        Ok(Self {
+            inputs: MlpInputs::Separate {
+                gate: gate_proj,
+                up: up_proj,
+            },
+            down_proj,
+        })
+    }
+}
+
+// Transformer Block.
+pub struct TransformerBlock {
+    pub self_attn: Attention,
+    pub mlp: MLP,
+    pub input_layernorm: RMSNorm,
+    pub post_attention_layernorm: RMSNorm,
+}
+
+impl TransformerBlock {
+    pub fn forward(
+        &self,
+        x: &MlxArray,
+        cache: &mut KVCache,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_with_mode(x, AttentionMode::Cached(cache, mask))
+    }
+
+    fn forward_with_mode(&self, x: &MlxArray, mode: AttentionMode<'_>) -> UniquePtr<MlxArray> {
+        // Pre-norm attention
+        let normed = self.input_layernorm.forward(x);
+        let attn_out = self.self_attn.forward_with_mode(&normed, mode);
+        let h = mlxcel_core::add(x, &attn_out);
+
+        // Pre-norm FFN
+        let normed = self.post_attention_layernorm.forward(&h);
+        let ff_out = self.mlp.forward(&normed);
+        mlxcel_core::add(&h, &ff_out)
+    }
+
+    pub fn from_weights(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        layer_idx: usize,
+    ) -> Result<Self, String> {
+        Self::from_weights_with_rope(weights, args, layer_idx, &args.rope_scaling_kind())
+    }
+
+    pub fn from_weights_with_rope(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        layer_idx: usize,
+        rope: &RopeScalingKind,
+    ) -> Result<Self, String> {
+        let prefix = format!("model.layers.{}", layer_idx);
+
+        let self_attn = Attention::from_weights_with_rope(
+            weights,
+            args,
+            &format!("{}.self_attn", prefix),
+            rope,
+        )?;
+        let mlp = MLP::from_weights(weights, args, &format!("{}.mlp", prefix))?;
+
+        let input_norm_weight =
+            get_weight_copy(weights, &format!("{}.input_layernorm.weight", prefix))?;
+        let post_norm_weight = get_weight_copy(
+            weights,
+            &format!("{}.post_attention_layernorm.weight", prefix),
+        )?;
+
+        let input_layernorm = RMSNorm::new(input_norm_weight, args.rms_norm_eps);
+        let post_attention_layernorm = RMSNorm::new(post_norm_weight, args.rms_norm_eps);
+
+        Ok(Self {
+            self_attn,
+            mlp,
+            input_layernorm,
+            post_attention_layernorm,
+        })
+    }
+}
+
+// Qwen3 Model.
+pub struct Qwen3Model {
+    pub embed_tokens: UnifiedEmbedding,
+    pub layers: Vec<TransformerBlock>,
+    pub norm: RMSNorm,
+    pub lm_head: Option<UnifiedLinear>,
+    pub tie_word_embeddings: bool,
+}
+
+impl Qwen3Model {
+    /// Every weight array the model holds, as built (after dtype conversion,
+    /// QKV fusion and any MLP packing). Used to wire resident weights.
+    pub(crate) fn weight_arrays(&self) -> Vec<&MlxArray> {
+        let mut out = Vec::new();
+        match &self.embed_tokens {
+            UnifiedEmbedding::Regular(table) => out.extend(table.weight.as_ref()),
+            UnifiedEmbedding::Quantized(table) => {
+                out.extend(table.weight.as_ref());
+                out.extend(table.scales.as_ref());
+                out.extend(table.biases.as_ref().and_then(|b| b.as_ref()));
+            }
+        }
+        for layer in &self.layers {
+            let attention = &layer.self_attn;
+            match &attention.qkv_proj.qkv_proj {
+                mlxcel_core::layers::QkvProjection::Fused(qkv) => push_linear_arrays(&mut out, qkv),
+                mlxcel_core::layers::QkvProjection::Split { q, k, v } => {
+                    for projection in [q, k, v] {
+                        push_linear_arrays(&mut out, projection);
+                    }
+                }
+            }
+            push_linear_arrays(&mut out, &attention.o_proj);
+            for norm in [
+                &attention.q_norm,
+                &attention.k_norm,
+                &layer.input_layernorm,
+                &layer.post_attention_layernorm,
+            ] {
+                out.extend(norm.weight.as_ref());
+            }
+            layer.mlp.push_weight_arrays(&mut out);
+        }
+        out.extend(self.norm.weight.as_ref());
+        if let Some(head) = &self.lm_head {
+            push_linear_arrays(&mut out, head);
+        }
+        out
+    }
+
+    pub fn forward(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_impl(input_ids, None, caches, mask)
+    }
+
+    /// Everything up to and including the final norm: `[B, L, hidden_size]`
+    /// hidden states, with no head applied.
+    ///
+    /// Split out of [`Qwen3Model::forward_impl`] so an embedding wrapper can
+    /// reach the hidden states without materializing a `[B, L, vocab_size]`
+    /// logit tensor it would immediately discard. `forward_impl` calls this
+    /// and then applies the head, so the generation output is unchanged.
+    ///
+    /// Used by: Qwen3 generation, Qwen3Embedding, #1356 (Qwen3 generative
+    /// reranker).
+    pub(crate) fn forward_hidden(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let mut h = if let Some(embeddings) = input_embeddings {
+            mlxcel_core::copy(embeddings)
+        } else {
+            self.embed_tokens.forward(input_ids)
+        };
+
+        // Pass through transformer layers
+        let n = self.layers.len();
+        for (i, layer) in self.layers.iter().enumerate() {
+            h = layer.forward(&h, &mut caches[i], mask);
+            pipeline_hint(&h, i, n);
+        }
+
+        // Final norm
+        self.norm.forward(&h)
+    }
+
+    /// Full-sequence causal embedding prefill with RoPE positions starting at zero.
+    /// With right padding, only hidden states in the real prefix may be consumed.
+    pub(super) fn forward_embedding_prefill(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
+        let mut h = self.embed_tokens.forward(input_ids);
+        for (i, layer) in self.layers.iter().enumerate() {
+            h = layer.forward_with_mode(&h, AttentionMode::CausalPrefill);
+            pipeline_hint(&h, i, self.layers.len());
+        }
+        self.norm.forward(&h)
+    }
+
+    /// Forward with optional pre-computed embeddings (for VLM prefill).
+    /// Used by: MiniCPM-o VLM
+    pub fn forward_impl(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let h = self.forward_hidden(input_ids, input_embeddings, caches, mask);
+        self.logits_from_hidden(&h)
+    }
+
+    /// LM head (or the tied embedding) over normalized hidden states.
+    fn logits_from_hidden(&self, h: &MlxArray) -> UniquePtr<MlxArray> {
+        if let Some(ref lm_head) = self.lm_head {
+            lm_head.forward(h)
+        } else {
+            self.embed_tokens.as_linear(h)
+        }
+    }
+
+    pub fn make_caches(&self) -> Vec<KVCache> {
+        (0..self.layers.len()).map(|_| KVCache::new()).collect()
+    }
+
+    pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
+        let group_size = args.group_size();
+        let bits = args.bits();
+        let rope = args.rope_scaling_kind();
+
+        // Load quantized embedding
+        let embed_tokens =
+            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+
+        // Load layers
+        let mut layers = Vec::with_capacity(args.num_hidden_layers);
+        for i in 0..args.num_hidden_layers {
+            let layer = TransformerBlock::from_weights_with_rope(weights, args, i, &rope)?;
+            layers.push(layer);
+        }
+
+        // Load final norm
+        let norm_weight = get_weight_copy(weights, "model.norm.weight")?;
+        let norm = RMSNorm::new(norm_weight, args.rms_norm_eps);
+
+        // Load LM head (or use tied embeddings)
+        let lm_head = if args.tie_word_embeddings {
+            None
+        } else {
+            Some(UnifiedLinear::from_weights(
+                weights, "lm_head", group_size, bits,
+            )?)
+        };
+
+        Ok(Self {
+            embed_tokens,
+            layers,
+            norm,
+            lm_head,
+            tie_word_embeddings: args.tie_word_embeddings,
+        })
+    }
+}
+
+// Helper Functions.
+fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray>, String> {
+    weights
+        .get(name)
+        .map(|w| mlxcel_core::copy(w))
+        .ok_or_else(|| format!("Weight not found: {}", name))
+}

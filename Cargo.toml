@@ -21,6 +21,7 @@
 members = [
     ".",
     "src/lib/mlxcel-core",
+    "src/lib/mlxcel-embed",
     "src/lib/mlxcel-mlx-pin",
     "src/lib/mlxcel-surgery",
     "src/lib/mlxcel-xla",
