@@ -142,6 +142,35 @@ impl EmbeddingEngine {
         self
     }
 
+    /// `mlock` the model's weight buffers so macOS cannot compress or swap
+    /// them while the server is idle (the embedding counterpart of
+    /// `MLXCEL_WIRE_WEIGHTS`, whose load scope the embedding loader does not
+    /// use and which would miss weights replaced by bf16 conversion or
+    /// fusion). Call after warm-up, when every buffer is evaluated. Wiring
+    /// stops before the system wired total would exceed RAM minus the macOS
+    /// reserve. Returns `None` off macOS or when the model has no weights to
+    /// enumerate.
+    pub fn wire_weights(&self) -> Option<mlxcel_core::weight_wiring::WireReport> {
+        let arrays = self.loaded.model.weight_arrays();
+        if arrays.is_empty() {
+            return None;
+        }
+        for array in &arrays {
+            mlxcel_core::eval(array);
+        }
+        let ranges: Vec<(usize, usize)> = arrays
+            .iter()
+            .map(|array| {
+                (
+                    mlxcel_core::array_data_address(array),
+                    mlxcel_core::array_nbytes(array),
+                )
+            })
+            .filter(|&(address, len)| address != 0 && len != 0)
+            .collect();
+        wire_ranges_macos(&ranges)
+    }
+
     /// The pooling this checkpoint resolved, for `/props` (#1452).
     #[must_use]
     pub fn pooling(&self) -> super::PoolingMode {
@@ -471,4 +500,37 @@ impl EmbeddingEngine {
                 .collect())
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn wire_ranges_macos(ranges: &[(usize, usize)]) -> Option<mlxcel_core::weight_wiring::WireReport> {
+    use mlxcel_core::host_memory::host_memory_status;
+    use mlxcel_core::weight_wiring::{WIRE_CHUNK_BYTES, merge_page_ranges, wire_ranges};
+    // SAFETY: `sysconf` has no memory preconditions.
+    let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    let ceiling = host_memory_status()?.wired_ceiling_bytes();
+    Some(wire_ranges(
+        &merge_page_ranges(ranges, page_size),
+        ceiling,
+        WIRE_CHUNK_BYTES,
+        || host_memory_status().map(|status| status.wired_bytes),
+        |address, len| {
+            // SAFETY: `mlock` changes only the pageability of a range owned by
+            // a live MLX buffer; an unmapped range is reported as an error.
+            if unsafe { libc::mlock(address as *const libc::c_void, len) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            }
+        },
+        |address, len| {
+            // SAFETY: as above; a failure only leaves the range wired.
+            let _ = unsafe { libc::munlock(address as *const libc::c_void, len) };
+        },
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wire_ranges_macos(_: &[(usize, usize)]) -> Option<mlxcel_core::weight_wiring::WireReport> {
+    None
 }

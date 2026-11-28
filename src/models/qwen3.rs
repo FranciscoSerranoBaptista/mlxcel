@@ -471,7 +471,38 @@ enum MlpInputs {
     },
 }
 
+/// Push the arrays of one linear layer, dense or quantized.
+fn push_linear_arrays<'a>(out: &mut Vec<&'a MlxArray>, layer: &'a UnifiedLinear) {
+    match layer {
+        UnifiedLinear::Regular(linear) => {
+            out.extend(linear.weight.as_ref());
+            out.extend(linear.bias.as_ref().and_then(|b| b.as_ref()));
+        }
+        UnifiedLinear::Quantized { weight, bias } => {
+            out.extend(weight.weight.as_ref());
+            out.extend(weight.scales.as_ref());
+            out.extend(weight.biases.as_ref().and_then(|b| b.as_ref()));
+            out.extend(bias.as_ref().and_then(|b| b.as_ref()));
+        }
+    }
+}
+
 impl MLP {
+    /// The arrays this MLP reads, packed or separate.
+    pub(super) fn push_weight_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        match &self.inputs {
+            MlpInputs::Separate { gate, up } => {
+                push_linear_arrays(out, gate);
+                push_linear_arrays(out, up);
+            }
+            MlpInputs::Packed { projection, .. } => {
+                out.extend(projection.weight.as_ref());
+                out.extend(projection.bias.as_ref().and_then(|b| b.as_ref()));
+            }
+        }
+        push_linear_arrays(out, &self.down_proj);
+    }
+
     pub(super) fn pack_embedding_inputs(&mut self) -> anyhow::Result<()> {
         let MlpInputs::Separate { gate, up } = &self.inputs else {
             return Ok(());
@@ -684,6 +715,46 @@ pub struct Qwen3Model {
 }
 
 impl Qwen3Model {
+    /// Every weight array the model holds, as built (after dtype conversion,
+    /// QKV fusion and any MLP packing). Used to wire resident weights.
+    pub(crate) fn weight_arrays(&self) -> Vec<&MlxArray> {
+        let mut out = Vec::new();
+        match &self.embed_tokens {
+            UnifiedEmbedding::Regular(table) => out.extend(table.weight.as_ref()),
+            UnifiedEmbedding::Quantized(table) => {
+                out.extend(table.weight.as_ref());
+                out.extend(table.scales.as_ref());
+                out.extend(table.biases.as_ref().and_then(|b| b.as_ref()));
+            }
+        }
+        for layer in &self.layers {
+            let attention = &layer.self_attn;
+            match &attention.qkv_proj.qkv_proj {
+                mlxcel_core::layers::QkvProjection::Fused(qkv) => push_linear_arrays(&mut out, qkv),
+                mlxcel_core::layers::QkvProjection::Split { q, k, v } => {
+                    for projection in [q, k, v] {
+                        push_linear_arrays(&mut out, projection);
+                    }
+                }
+            }
+            push_linear_arrays(&mut out, &attention.o_proj);
+            for norm in [
+                &attention.q_norm,
+                &attention.k_norm,
+                &layer.input_layernorm,
+                &layer.post_attention_layernorm,
+            ] {
+                out.extend(norm.weight.as_ref());
+            }
+            layer.mlp.push_weight_arrays(&mut out);
+        }
+        out.extend(self.norm.weight.as_ref());
+        if let Some(head) = &self.lm_head {
+            push_linear_arrays(&mut out, head);
+        }
+        out
+    }
+
     pub fn forward(
         &self,
         input_ids: &MlxArray,

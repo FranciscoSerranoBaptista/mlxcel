@@ -79,6 +79,12 @@ pub trait EmbeddingModel {
         anyhow::bail!("packed MLP is only supported by the Qwen3 embedder")
     }
 
+    /// Every weight array of the model as built, for wiring. Empty for
+    /// families that do not enumerate their weights.
+    fn weight_arrays(&self) -> Vec<&MlxArray> {
+        Vec::new()
+    }
+
     /// Every row has a nonempty real prefix. Optional lengths identify those prefixes.
     fn embed_right_padded(
         &self,

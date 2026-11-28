@@ -429,3 +429,24 @@ fn qwen3_embedding_checkpoint_matches_the_model_card_similarity_matrix() {
         observed[0][0], observed[0][1], observed[1][0], observed[1][1]
     );
 }
+
+#[test]
+fn weight_arrays_cover_every_weight_once_before_and_after_packing() {
+    let _guard = mlx_test_guard();
+    let args = tiny_args(3);
+    let weights = tiny_weights(&args);
+    let expected: usize = weights.values().map(|w| mlxcel_core::array_nbytes(w)).sum();
+    let mut model = build(&args, &weights).unwrap();
+    drop(weights);
+    let total = |model: &Qwen3EmbeddingModel| -> usize {
+        model
+            .weight_arrays()
+            .iter()
+            .map(|a| mlxcel_core::array_nbytes(a))
+            .sum()
+    };
+    // Q/K/V are fused into one array at build; the bytes are unchanged.
+    assert_eq!(total(&model), expected);
+    model.pack_embedding_mlp().unwrap();
+    assert_eq!(total(&model), expected);
+}

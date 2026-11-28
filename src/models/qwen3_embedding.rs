@@ -134,6 +134,10 @@ impl EmbeddingModel for Qwen3EmbeddingModel {
         Ok(())
     }
 
+    fn weight_arrays(&self) -> Vec<&MlxArray> {
+        self.model.weight_arrays()
+    }
+
     fn embed_right_padded(
         &self,
         batch: &EmbeddingBatch,
