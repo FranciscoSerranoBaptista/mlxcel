@@ -281,6 +281,32 @@ impl EmbeddingEngine {
         token_rows: &[Vec<u32>],
         options: &EmbedOptions,
     ) -> Result<EmbedReply, EmbeddingEngineError> {
+        self.embed_tokens_with(token_rows, options, false)
+    }
+
+    /// [`Self::embed_tokens`] with float32 activations through the whole
+    /// forward pass. Slower and not bit-identical to the default path; meant
+    /// as a fallback for rows whose half-precision forward overflows to
+    /// non-finite values. Requires the Qwen3 embedding prefill path.
+    pub fn embed_tokens_f32(
+        &self,
+        token_rows: &[Vec<u32>],
+        options: &EmbedOptions,
+    ) -> Result<EmbedReply, EmbeddingEngineError> {
+        if !self.qwen3_embedding_prefill {
+            return Err(EmbeddingEngineError::Internal(
+                "float32 activations need the Qwen3 embedding prefill path".to_string(),
+            ));
+        }
+        self.embed_tokens_with(token_rows, options, true)
+    }
+
+    fn embed_tokens_with(
+        &self,
+        token_rows: &[Vec<u32>],
+        options: &EmbedOptions,
+        f32: bool,
+    ) -> Result<EmbedReply, EmbeddingEngineError> {
         self.validate_dimensions(options.dimensions)?;
         let vocab_size = self.vocab_size();
         let needs_type_ids = self.loaded.model.needs_token_type_ids();
@@ -302,7 +328,7 @@ impl EmbeddingEngine {
             let type_ids = needs_type_ids.then(|| vec![0; ids.len()]);
             rows.push(EncodedRow { ids, type_ids });
         }
-        self.run_rows(rows, self.post_options(options))
+        self.run_rows_with(rows, self.post_options(options), f32)
     }
 
     /// Sort rows by length, cut them into micro-batches, run each, and write
@@ -311,6 +337,15 @@ impl EmbeddingEngine {
         &self,
         rows: Vec<EncodedRow>,
         post: PostOptions,
+    ) -> Result<EmbedReply, EmbeddingEngineError> {
+        self.run_rows_with(rows, post, false)
+    }
+
+    fn run_rows_with(
+        &self,
+        rows: Vec<EncodedRow>,
+        post: PostOptions,
+        f32: bool,
     ) -> Result<EmbedReply, EmbeddingEngineError> {
         let prompt_tokens: usize = rows.iter().map(|r| r.ids.len()).sum();
         let mut order: Vec<usize> = (0..rows.len()).collect();
@@ -324,7 +359,7 @@ impl EmbeddingEngine {
                 self.loaded.pad_token_id,
                 self.loaded.model.pad_to_max_length(),
             );
-            let produced = self.forward_batch(&batch, post)?;
+            let produced = self.forward_batch(&batch, post, f32)?;
             for (&index, vector) in chunk.iter().zip(produced) {
                 vectors[index] = Some(vector);
             }
@@ -349,6 +384,7 @@ impl EmbeddingEngine {
         &self,
         batch: &EncodedBatch,
         post: PostOptions,
+        f32: bool,
     ) -> Result<Vec<EmbeddingVector>, EmbeddingEngineError> {
         let input_ids = batch.input_ids_array();
         let attention_mask = batch.attention_mask_array();
@@ -363,7 +399,17 @@ impl EmbeddingEngine {
             token_type_ids: token_type_ids.as_deref(),
         };
         // run_rows uses EncodedBatch::from_rows, which right-pads every row.
-        let output = if self.qwen3_embedding_prefill && !batch.token_counts.contains(&0) {
+        let lengths = self.direct_pool.then_some(batch.token_counts.as_slice());
+        let output = if f32 {
+            self.loaded
+                .model
+                .embed_right_padded_f32(&embed_batch, lengths)
+                .unwrap_or_else(|| {
+                    Err(anyhow::anyhow!(
+                        "this family has no float32 activation path"
+                    ))
+                })
+        } else if self.qwen3_embedding_prefill && !batch.token_counts.contains(&0) {
             self.loaded.model.embed_right_padded(
                 &embed_batch,
                 self.direct_pool.then_some(&batch.token_counts),

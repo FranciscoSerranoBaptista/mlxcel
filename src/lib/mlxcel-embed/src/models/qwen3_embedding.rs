@@ -142,27 +142,15 @@ impl EmbeddingModel for Qwen3EmbeddingModel {
         if self.pooling != PoolingMode::LastToken {
             return self.embed(batch);
         }
-        // At every real query, all right-padding keys are already in the future.
-        // For the direct gather, the packer supplies the same real prefix lengths.
-        let hidden = self.model.forward_embedding_prefill(batch.input_ids);
-        let embeddings = if let Some(lengths) = lengths {
-            let shape = mlxcel_core::array_shape(&hidden);
-            anyhow::ensure!(
-                lengths.len() == shape[0] as usize
-                    && lengths.iter().all(|&n| n > 0 && n <= shape[1] as usize),
-                "invalid real token counts"
-            );
-            let last: Vec<i32> = lengths.iter().map(|&n| (n - 1) as i32).collect();
-            let index = mlxcel_core::from_slice_i32(&last, &[shape[0], 1]);
-            let selected = crate::embeddings::pooling::gather_rows(&hidden, &index);
-            mlxcel_core::astype(&selected, mlxcel_core::dtype::FLOAT32)
-        } else {
-            pool(&hidden, batch.attention_mask, self.pooling)
-        };
-        Ok(EmbeddingOutput {
-            embeddings,
-            last_hidden_state: None,
-        })
+        self.prefill_pool(batch, lengths, false)
+    }
+
+    fn embed_right_padded_f32(
+        &self,
+        batch: &EmbeddingBatch,
+        lengths: Option<&[usize]>,
+    ) -> Option<Result<EmbeddingOutput>> {
+        (self.pooling == PoolingMode::LastToken).then(|| self.prefill_pool(batch, lengths, true))
     }
 
     fn default_pooling(&self) -> PoolingMode {
@@ -189,6 +177,42 @@ impl EmbeddingModel for Qwen3EmbeddingModel {
             Some(task) => format!("Instruct: {task}\nQuery: {text}"),
             None => text.to_string(),
         }
+    }
+}
+
+impl Qwen3EmbeddingModel {
+    /// Right-padded causal prefill, then last-token pooling. At every real
+    /// query, all right-padding keys are already in the future. For the direct
+    /// gather, the packer supplies the same real prefix lengths.
+    fn prefill_pool(
+        &self,
+        batch: &EmbeddingBatch,
+        lengths: Option<&[usize]>,
+        f32: bool,
+    ) -> Result<EmbeddingOutput> {
+        let hidden = if f32 {
+            self.model.forward_embedding_prefill_f32(batch.input_ids)
+        } else {
+            self.model.forward_embedding_prefill(batch.input_ids)
+        };
+        let embeddings = if let Some(lengths) = lengths {
+            let shape = mlxcel_core::array_shape(&hidden);
+            anyhow::ensure!(
+                lengths.len() == shape[0] as usize
+                    && lengths.iter().all(|&n| n > 0 && n <= shape[1] as usize),
+                "invalid real token counts"
+            );
+            let last: Vec<i32> = lengths.iter().map(|&n| (n - 1) as i32).collect();
+            let index = mlxcel_core::from_slice_i32(&last, &[shape[0], 1]);
+            let selected = crate::embeddings::pooling::gather_rows(&hidden, &index);
+            mlxcel_core::astype(&selected, mlxcel_core::dtype::FLOAT32)
+        } else {
+            pool(&hidden, batch.attention_mask, self.pooling)
+        };
+        Ok(EmbeddingOutput {
+            embeddings,
+            last_hidden_state: None,
+        })
     }
 }
 

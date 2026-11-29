@@ -697,7 +697,29 @@ impl Qwen3Model {
     /// Full-sequence causal embedding prefill with RoPE positions starting at zero.
     /// With right padding, only hidden states in the real prefix may be consumed.
     pub(super) fn forward_embedding_prefill(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
+        self.forward_embedding_prefill_with(input_ids, false)
+    }
+
+    /// [`Self::forward_embedding_prefill`] with the hidden state cast to
+    /// float32 after the embedding lookup, so every later activation is
+    /// float32 (matmuls promote the FP16 weights). A fallback for rows whose
+    /// FP16 activations overflow; normal rows keep the FP16 path.
+    pub(super) fn forward_embedding_prefill_f32(
+        &self,
+        input_ids: &MlxArray,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_embedding_prefill_with(input_ids, true)
+    }
+
+    fn forward_embedding_prefill_with(
+        &self,
+        input_ids: &MlxArray,
+        f32: bool,
+    ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
+        if f32 {
+            h = mlxcel_core::astype(&h, mlxcel_core::dtype::FLOAT32);
+        }
         for (i, layer) in self.layers.iter().enumerate() {
             h = layer.forward_with_mode(&h, AttentionMode::CausalPrefill);
             pipeline_hint(&h, i, self.layers.len());

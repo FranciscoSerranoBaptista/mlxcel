@@ -31,11 +31,11 @@ pub(crate) mod embedding_test_support;
 
 pub use detection::get_model_type;
 pub use qwen3_embedding::Qwen3EmbeddingModel;
+pub(crate) use sanitize::config_has_quantization_metadata;
 pub use sanitize::{
     bf16_to_f16_at_load, convert_bf16_weights, convert_bf16_weights_with_keep,
     sanitize_config_json, warn_bf16_precision,
 };
-pub(crate) use sanitize::config_has_quantization_metadata;
 
 /// Supported model types.
 ///

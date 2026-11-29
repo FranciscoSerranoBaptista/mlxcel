@@ -509,4 +509,3 @@ fn warn_cpu_only_on_nvidia_host() {
          See docs/installation.md (Linux with CUDA)."
     );
 }
-

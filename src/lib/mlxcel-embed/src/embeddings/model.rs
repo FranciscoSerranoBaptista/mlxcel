@@ -81,6 +81,16 @@ pub trait EmbeddingModel {
         self.embed(batch)
     }
 
+    /// [`Self::embed_right_padded`] with float32 activations, for rows whose
+    /// half-precision forward overflows. `None` when the family has no such path.
+    fn embed_right_padded_f32(
+        &self,
+        _batch: &EmbeddingBatch,
+        _lengths: Option<&[usize]>,
+    ) -> Option<Result<EmbeddingOutput>> {
+        None
+    }
+
     /// Pooling the family applies when the checkpoint ships no
     /// `1_Pooling/config.json`. Families resolve the effective mode at load
     /// time through [`super::pooling::resolve_pooling_mode`].

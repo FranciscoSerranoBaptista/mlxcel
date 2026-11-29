@@ -205,8 +205,12 @@ pub(crate) fn local_checkpoint(repo_id: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HF_HOME").map(|home| PathBuf::from(home).join("hub")))
         .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".cache").join("huggingface").join("hub"))
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home)
+                    .join(".cache")
+                    .join("huggingface")
+                    .join("hub")
+            })
         });
     let snapshots = hub?
         .join(format!("models--{}", repo_id.replace('/', "--")))
