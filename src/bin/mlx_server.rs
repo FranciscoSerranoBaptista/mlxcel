@@ -51,8 +51,9 @@ use mlxcel::server::{
     env_fallback_prompt_cache_min_prefix, env_fallback_prompt_cache_snapshot_capacity_bytes,
     env_fallback_prompt_cache_snapshot_max_entries, env_fallback_prompt_cache_snapshot_ttl,
     env_fallback_prompt_cache_ttl, env_fallback_reasoning_budget, env_fallback_reranker_model,
-    env_fallback_settings_endpoint, env_fallback_ubatch_size, long_cli_flag_was_set,
-    resolve_image_only_mode, resolve_llama_model_source, start_server, superseded_model_notice,
+    env_fallback_settings_endpoint, env_fallback_ubatch_size, env_fallback_value_less_server_flags,
+    long_cli_flag_was_set, resolve_image_only_mode, resolve_llama_model_source, start_server,
+    superseded_model_notice,
 };
 
 /// mlxcel-server: llama-server compatible HTTP server for MLX inference
@@ -543,6 +544,21 @@ struct ServerArgs {
     )]
     decode_timeout: u64,
 
+    /// Seconds live connections get to finish after SIGTERM or SIGINT (#3483)
+    ///
+    /// On the first signal the server stops accepting, lets in-flight
+    /// responses (streams included) complete, aborts what is still open at
+    /// this deadline, joins its model workers and exits 0. `0` aborts in-flight
+    /// connections at once. A second signal exits 1 without draining. Also
+    /// reads `MLXCEL_SHUTDOWN_TIMEOUT`.
+    #[arg(
+        long = "shutdown-timeout",
+        env = "MLXCEL_SHUTDOWN_TIMEOUT",
+        default_value_t = mlxcel::server::transport::DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        value_name = "SECONDS"
+    )]
+    shutdown_timeout: u64,
+
     /// Prefix path the server serves from, without the trailing slash
     ///
     /// `--api-prefix /llama` moves every route under `/llama`, so
@@ -589,7 +605,7 @@ struct ServerArgs {
     /// Allow multiple sockets to bind to the same port (SO_REUSEPORT)
     ///
     /// Also reads `LLAMA_ARG_REUSE_PORT`.
-    #[arg(long = "reuse-port", env = "LLAMA_ARG_REUSE_PORT")]
+    #[arg(long = "reuse-port")]
     reuse_port: bool,
 
     /// Path to a file with a PEM-encoded SSL certificate
@@ -1202,11 +1218,15 @@ struct ServerArgs {
     _no_slots: bool,
 
     /// Enable /props endpoint
-    #[arg(long = "props", env = "LLAMA_ARG_ENDPOINT_PROPS")]
+    ///
+    /// Also reads `LLAMA_ARG_ENDPOINT_PROPS`.
+    #[arg(long = "props")]
     props: bool,
 
     /// Enable /metrics endpoint
-    #[arg(long = "metrics", env = "LLAMA_ARG_ENDPOINT_METRICS")]
+    ///
+    /// Also reads `LLAMA_ARG_ENDPOINT_METRICS`.
+    #[arg(long = "metrics")]
     metrics: bool,
 
     /// Enable authenticated GET/PATCH /v1/settings endpoints
@@ -2269,6 +2289,9 @@ fn main() -> anyhow::Result<()> {
     // Default the CUDA kernel JIT cache to a persistent, MLX-pin-scoped dir so
     // the first-run kernel compilation is paid once per machine, not every boot.
     mlxcel_core::ensure_persistent_ptx_cache();
+    // Rule 1 of the ROCm kernel disk cache's trust check (#3527): its own
+    // group, when provably private, counts as the user's on a cache path.
+    mlxcel_core::ensure_hsaco_cache_trust();
 
     // Raise MLX_MAX_OPS_PER_BUFFER on pre-M5 Apple Silicon to close decode
     // command-buffer dispatch-gap idle (#353). Hardware-gated, a no-op when the
@@ -2490,6 +2513,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         long_cli_flag_was_set("no-slots"),
         &mut startup_notices,
     );
+    env_fallback_value_less_server_flags(&mut args.metrics, &mut args.props, &mut args.reuse_port);
     env_fallback_api_keys(&mut args.api_key);
     env_fallback_api_key_files(&mut args.api_key_file);
     env_fallback_cors_credentials(
@@ -2958,6 +2982,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         timeout_was_set: long_cli_flag_was_set("timeout")
             || std::env::var_os("LLAMA_ARG_TIMEOUT").is_some(),
         decode_timeout: args.decode_timeout,
+        shutdown_timeout: args.shutdown_timeout,
         sleep_idle_seconds: args.sleep_idle_seconds,
         decode_timeout_was_set: long_cli_flag_was_set("decode-timeout")
             || std::env::var_os("MLXCEL_DECODE_TIMEOUT").is_some(),
@@ -3995,6 +4020,11 @@ mod tests {
         env_fallback_draft_model(&mut args.model_draft, &mut Vec::new());
         env_fallback_log_file(&mut args.log_file, &mut Vec::new());
         env_fallback_endpoint_slots(&mut args.slots, false, false, &mut Vec::new());
+        env_fallback_value_less_server_flags(
+            &mut args.metrics,
+            &mut args.props,
+            &mut args.reuse_port,
+        );
         assert_eq!(args.batch_size, Some(111));
         assert_eq!(args.ubatch_size, Some(22));
         assert_eq!(

@@ -57,8 +57,8 @@ roofline, while per-request decode rate falls proportionally. The defaults:
   forward per tick: families with a native decode path include Llama 3,
   Llama 4, Qwen 3, Gemma 3, Gemma 3n text/VLM, Gemma 4 text/VLM/Unified,
   Helium, Qwen3-MoE, Ministral 3, ExaOne 4, Mellum, Laguna, Step 3.5,
-  Step 3.7 VLM text decode, AFMoE (Trinity), Kolibri-1, DeepSeek V4,
-  IQuestLoopCoder, Inkling text/VLM, and Inkling 2 text/VLM. The latter six model-owned families batch projections and
+  Step 3.7 VLM text decode, AFMoE (Trinity), Kolibri-1, PLaMo 3, DeepSeek V4,
+  IQuestLoopCoder, Inkling text/VLM, and Inkling 2 text/VLM. The latter seven model-owned families batch projections and
   feed-forward operations while retaining sequence-local attention caches;
   Inkling stacks convolution tails and DeepSeek V4 updates pooling per row.
   Inkling 2 (#3377) runs one forward over every row, including Mini's three
@@ -77,8 +77,8 @@ roofline, while per-request decode rate falls proportionally. The defaults:
   Apertus, Cohere, Cohere 2,
   Ernie 4.5 dense, ExaOne, Gemma, Gemma 2, GLM-4, Granite, Hunyuan v1 dense,
   GPT-2, GPT-BigCode, GPT-NeoX, GPT-OSS, InternLM 2/3, MiMo, MiniCPM, MiniMax-M3,
-  NanoChat, Nemotron, OLMo, OLMo 2/3, OpenELM, Phi, Phi-3, Phi-3-small,
-  StableLM, BitNet, Seed-OSS, SmolLM3, StarCoder2, and
+  Nanbeige4.2, NanoChat, Nemotron, OLMo, OLMo 2/3, OpenELM, Phi, Phi-3, Phi-3-small,
+  StableLM, BitNet, Seed-OSS, SmolLM3, StarCoder2, Talkie, Lille 130M, and
   TeleChat3, Mixtral, PhiMoE, Phixtral, Qwen2-MoE, OLMoE, DBRX, DeepSeek v1,
   GLM-4 MoE, ERNIE 4.5 MoE, Hunyuan MoE, Bailing MoE, Dots1, MiniMax,
   Klear, Solar Open, Exaone MoE, and Cohere 2 MoE, plus the MLA backbones

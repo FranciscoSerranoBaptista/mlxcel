@@ -137,6 +137,10 @@ impl Qwen3VLConfig {
 pub(crate) struct InterleavedMRoPE {
     inv_freq: Vec<f32>,
     mrope_section: Vec<i32>,
+    /// Multiplies cos and sin in [`Self::forward`], so the rotated lanes of
+    /// Q and K carry it and nothing else does. `1.0` (no multiply) except
+    /// for a table built by [`Self::with_inv_freq`].
+    attention_factor: f32,
 }
 
 impl InterleavedMRoPE {
@@ -148,6 +152,30 @@ impl InterleavedMRoPE {
         Self {
             inv_freq,
             mrope_section,
+            attention_factor: 1.0,
+        }
+    }
+
+    /// An MRoPE over explicit inverse frequencies, with an attention factor
+    /// that scales cos and sin.
+    ///
+    /// For a YaRN `rope_parameters` block (Blaizzy/mlx-vlm#2649): `inv_freq`
+    /// is the reciprocal of the YaRN divisor table and `attention_factor` the
+    /// transformers attention factor, which upstream's
+    /// `Qwen3_5RotaryEmbedding` applies to cos and sin the same way.
+    /// [`Self::apply_metal`] does not read the factor; its one caller,
+    /// Qwen4-Exp, never builds this variant.
+    ///
+    /// Used by: Qwen 3.5 VLM (`Qwen35Model::set_mrope`)
+    pub(crate) fn with_inv_freq(
+        inv_freq: Vec<f32>,
+        mrope_section: Vec<i32>,
+        attention_factor: f32,
+    ) -> Self {
+        Self {
+            inv_freq,
+            mrope_section,
+            attention_factor,
         }
     }
 
@@ -170,6 +198,7 @@ impl InterleavedMRoPE {
         Self {
             inv_freq: mlxcel_core::utils::array_to_vec_f32(&frequencies),
             mrope_section,
+            attention_factor: 1.0,
         }
     }
 
@@ -272,6 +301,12 @@ impl InterleavedMRoPE {
         let cos = mlxcel_core::cos(&emb);
         let sin = mlxcel_core::sin(&emb);
 
+        if self.attention_factor != 1.0 {
+            return (
+                mlxcel_core::multiply_scalar(&cos, self.attention_factor),
+                mlxcel_core::multiply_scalar(&sin, self.attention_factor),
+            );
+        }
         (cos, sin)
     }
 
@@ -373,7 +408,6 @@ struct Attention {
     o_proj: UnifiedLinear,
     q_norm: RMSNorm,
     k_norm: RMSNorm,
-    mrope: InterleavedMRoPE,
     num_heads: i32,
     num_kv_heads: i32,
     head_dim: i32,
@@ -480,14 +514,11 @@ impl Attention {
             config.rms_norm_eps,
         )?;
 
-        let mrope = InterleavedMRoPE::new(head_dim, config.rope_theta, config.mrope_section());
-
         Ok(Self {
             qkv_proj,
             o_proj,
             q_norm,
             k_norm,
-            mrope,
             num_heads,
             num_kv_heads,
             head_dim: head_dim as i32,
@@ -496,12 +527,15 @@ impl Attention {
         })
     }
 
+    /// `cos`/`sin` are the interleaved MRoPE tables the model builds once per
+    /// forward (`Qwen3VLModel::mrope`), shared by every layer.
     fn forward(
         &self,
         x: &MlxArray,
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
-        position_ids: &MlxArray,
+        cos: &MlxArray,
+        sin: &MlxArray,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -524,8 +558,7 @@ impl Attention {
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
 
         // Apply interleaved MRoPE
-        let (cos, sin) = self.mrope.forward(position_ids);
-        let (q, k) = apply_multimodal_rotary_pos_emb(&q, &k, &cos, &sin);
+        let (q, k) = apply_multimodal_rotary_pos_emb(&q, &k, cos, sin);
 
         // KV cache
         let (k, v) = cache.update_and_fetch(k, v);
@@ -702,11 +735,12 @@ impl DecoderLayer {
         x: &MlxArray,
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
-        position_ids: &MlxArray,
+        cos: &MlxArray,
+        sin: &MlxArray,
     ) -> UniquePtr<MlxArray> {
         let r = self
             .attn
-            .forward(&self.input_layernorm.forward(x), cache, mask, position_ids);
+            .forward(&self.input_layernorm.forward(x), cache, mask, cos, sin);
         let h = mlxcel_core::add(x, &r);
         let r = self.mlp.forward(&self.post_attention_layernorm.forward(&h));
         mlxcel_core::add(&h, &r)
@@ -765,6 +799,10 @@ pub struct Qwen3VLModel {
     layers: Vec<DecoderLayer>,
     norm: RMSNorm,
     lm_head: UnifiedLinear,
+    /// Interleaved MRoPE shared by every layer. The tables depend only on the
+    /// position ids, so the model builds them once per forward and threads
+    /// `(cos, sin)` into each layer (#1686), as `qwen2_vl.rs` and mlx-vlm do.
+    mrope: InterleavedMRoPE,
     _config: Qwen3VLConfig,
     /// Per-sequence MRoPE state (mlx-vlm PR #1095). Each row
     /// in a server batch needs its own delta — the legacy fallback slot
@@ -824,6 +862,11 @@ impl Qwen3VLModel {
             layers,
             norm,
             lm_head,
+            mrope: InterleavedMRoPE::new(
+                config.head_dim(),
+                config.rope_theta,
+                config.mrope_section(),
+            ),
             _config: config.clone(),
             mrope_state: MRopeState::new(),
             deepstack_state: DeepStackState::new(),
@@ -1301,12 +1344,18 @@ impl Qwen3VLModel {
             None
         };
 
+        // MRoPE tables, built once per forward from this sequence's
+        // `position_ids` rather than once per layer. Every layer's rope config
+        // is identical, so the per-layer builds this replaces recomputed the
+        // same arrays `num_hidden_layers` times per decoded token (#1686).
+        let (cos, sin) = self.mrope.forward(&position_ids);
+
         // This sequence's DeepStack entry (the fallback for the CLI).
         self.deepstack_state.with_entry(seq_id, |deepstack| {
             let mut post_injection_hidden_states = Vec::new();
 
             for (layer_idx, layer) in self.layers.iter().enumerate() {
-                h = layer.forward(&h, &mut caches[layer_idx], mask, &position_ids);
+                h = layer.forward(&h, &mut caches[layer_idx], mask, &cos, &sin);
 
                 // DeepStack: inject visual features after this layer
                 if let Some(entry) = deepstack
@@ -1509,14 +1558,7 @@ impl Qwen3VLModel {
         positions: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
-        let tables = positions.map(|positions| {
-            self.layers
-                .first()
-                .expect("Qwen3VL native decode requires at least one layer")
-                .attn
-                .mrope
-                .forward(positions)
-        });
+        let tables = positions.map(|positions| self.mrope.forward(positions));
         for layer_idx in 0..self.layers.len() {
             let mut layer_caches = crate::models::batched_decode_cache::collect_layer_caches(
                 batch_caches,

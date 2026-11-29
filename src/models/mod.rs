@@ -186,6 +186,8 @@ pub mod deepseek_v2;
 pub mod deepseek_v3;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
+/// Dense Qwen3 and Llama as DSpark speculative-decoding targets (issue #3261).
+pub mod dense_speculative;
 pub mod diffusion_gemma;
 pub mod dots1;
 /// Binary-side drafter factory: builds the `glm4_moe_lite_mtp` and
@@ -254,6 +256,7 @@ pub mod laguna_sanitize;
 pub mod laguna_speculative;
 pub mod lfm2;
 pub mod lfm2_embedding;
+pub mod lille_130m;
 pub mod limite;
 pub(crate) mod limite_layers;
 pub mod llada2_moe;
@@ -291,6 +294,7 @@ pub mod muse_glimmer;
 pub(crate) mod muse_glimmer_cache;
 pub mod muse_glimmer_config;
 pub(crate) mod muse_glimmer_layers;
+pub mod nanbeige;
 pub mod nanochat;
 pub mod nemotron;
 pub mod nemotron_h;
@@ -312,6 +316,10 @@ pub mod phi4mm;
 pub mod phimoe;
 pub mod phixtral;
 pub mod plamo2;
+pub mod plamo3;
+pub mod plamo3_config;
+pub mod plamo3_layers;
+mod plamo3_lm;
 pub mod qwen2;
 pub mod qwen2_moe;
 pub mod qwen2_vl;
@@ -343,6 +351,11 @@ pub mod seed_oss;
 pub mod siglip_text;
 pub mod smollm3;
 pub mod solar_open;
+pub mod spark2_5;
+pub mod spark2_5_config;
+pub mod spark2_5_layers;
+mod spark2_5_lm;
+pub(crate) mod spark2_5_weights;
 /// Runtime block-vs-chain exactness gate shared by the MTP speculative paths.
 pub mod speculative_exactness;
 pub mod speculative_exactness_diag;
@@ -352,6 +365,7 @@ mod speculative_exactness_survey_tests;
 pub mod stablelm;
 pub mod starcoder2;
 pub mod step3p5;
+pub mod talkie;
 pub mod telechat3;
 #[cfg(test)]
 pub(crate) mod vl_embedding_test_images;
@@ -445,6 +459,7 @@ pub use klear::KlearModel;
 pub use kolibri1::Kolibri1Model;
 pub use laguna::{LagunaModel, LagunaWrapper};
 pub use lfm2::Lfm2Model;
+pub use lille_130m::Lille130mModel;
 pub use limite::{LimiteModel, LimiteWrapper};
 pub use llada2_moe::Llada2MoeModel;
 pub use llama3::Llama3Model;
@@ -473,6 +488,7 @@ pub use muse_glimmer::{
     DEFAULT_IMAGE_TOKEN_ID, MuseGlimmerConfig, MuseGlimmerTextConfig, MuseGlimmerTextModel,
     MuseGlimmerTextWrapper, MuseGlimmerVisionConfig,
 };
+pub use nanbeige::NanbeigeModel;
 pub use nanochat::NanoChatModel;
 pub use nemotron::NemotronModel;
 pub use nemotron_h::NemotronHModel;
@@ -493,6 +509,7 @@ pub use phi4mm::Phi4MMModel;
 pub use phimoe::PhiMoeModel;
 pub use phixtral::PhixtralModel;
 pub use plamo2::Plamo2Model;
+pub use plamo3::Plamo3Model;
 pub use qwen2::Qwen2Model;
 pub use qwen2_moe::Qwen2MoeModel;
 pub use qwen2_vl::Qwen2VLModel;
@@ -541,9 +558,11 @@ pub use seed_oss::SeedOssModel;
 pub use siglip_text::{SigLipTextArgs, SigLipTextModel};
 pub use smollm3::SmolLM3Model;
 pub use solar_open::SolarOpenModel;
+pub use spark2_5::Spark25Model;
 pub use stablelm::StableLMModel;
 pub use starcoder2::StarCoder2Model;
 pub use step3p5::Step3p5Model;
+pub use talkie::TalkieModel;
 pub use telechat3::TeleChat3Model;
 pub use whisper::WhisperModel;
 pub use xing4_0::Xing40Model;
@@ -731,6 +750,10 @@ pub enum ModelType {
     /// MoE without the attention gate, 384 experts top-6 routed on raw
     /// logits plus a correction bias, and a shared expert.
     Kolibri1,
+    /// Spark-X2.5 (`spark2_5`): dense three-sliding-to-one-full hybrid with
+    /// per-layer-type partial RoPE, a fused q/k/v projection and a per-head
+    /// sigmoid attention gate.
+    Spark25,
 
     // Apertus (Swiss AI)
     Apertus,
@@ -761,6 +784,8 @@ pub enum ModelType {
     GptBigCode, // GPT-BigCode (StarCoder / SantaCoder: GPT-2 block with multi-query attention)
     GptNeoX,    // GPT-NeoX (EleutherAI Pythia: interleaved per-head QKV, partial RoPE)
     NanoChat,   // nanochat (weightless RMSNorm, relu^2 MLP, mirrored RoPE, softcapped logits)
+    Nanbeige,   // Nanbeige4.2 looped Llama decoder (shared layer stack run num_loops times)
+    Talkie,     // talkie-lm Talkie (weightless RMSNorm, negated RoPE, scalar gains, embedding skip)
 
     // Code models
     StarCoder2,
@@ -770,6 +795,7 @@ pub enum ModelType {
     Limite, // Paradigma Limite (MUDD dense connections, sliding/NoPE-global, sigmoid-softcapped head)
 
     // Other Transformer models
+    Lille130m, // Lille 130M (fused-QKV GQA, in-sublayer RMSNorm, traditional RoPE)
     Helium,    // Kyutai Helium (Llama-shaped dense decoder with traditional RoPE)
     K2Horizon, // IFM K2-Horizon dense (Llama-shaped decoder with YaRN RoPE)
     TeleChat3, // TeleAI TeleChat3 (Llama-shaped dense decoder with YaRN RoPE scaling)
@@ -809,6 +835,9 @@ pub enum ModelType {
     // Preferred Networks PLaMo 2 (Mamba + attention interleaved hybrid)
     Plamo2,
     Plamo2VLM, // PLaMo 2.1 VL (plamo2vl): SigLIP tiles + RMSNorm/GELU adapter + PLaMo 2 text
+    /// Preferred Networks PLaMo 3 (`plamo3`): dense sliding/full attention hybrid
+    /// with q/k norms, offset RMSNorms and YaRN on the full-attention layers.
+    Plamo3,
 
     // IBM Granite 4.x (Mamba2 + attention interleaved hybrid)
     GraniteMoeHybrid,
@@ -1009,6 +1038,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Arcee,
     ModelType::Klear,
     ModelType::Kolibri1,
+    ModelType::Spark25,
     // Apertus (Swiss AI)
     ModelType::Apertus,
     // ByteDance Seed-OSS
@@ -1032,6 +1062,8 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::GptBigCode,
     ModelType::GptNeoX,
     ModelType::NanoChat,
+    ModelType::Talkie,
+    ModelType::Nanbeige,
     // Code models
     ModelType::StarCoder2,
     ModelType::Mellum,
@@ -1039,6 +1071,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Limite,
     // Other Transformer models
     ModelType::Helium,
+    ModelType::Lille130m,
     ModelType::K2Horizon,
     ModelType::TeleChat3,
     ModelType::MiniCPM,
@@ -1068,6 +1101,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     // Preferred Networks PLaMo 2
     ModelType::Plamo2,
     ModelType::Plamo2VLM,
+    ModelType::Plamo3,
     // IBM Granite 4.x hybrid
     ModelType::GraniteMoeHybrid,
     // Kimi models
@@ -1270,6 +1304,7 @@ impl ModelType {
                 "Aleph Alpha Kolibri-1 (sliding + full hybrid MoE)",
                 "Aleph Alpha",
             ),
+            ModelType::Spark25 => ("Spark-X2.5 (sliding + full hybrid, per-head gate)", "Spark"),
             ModelType::BailingMoeLinear => (
                 "Ling / Ring linear-attention MoE (GLA + full attention hybrid)",
                 "Bailing",
@@ -1370,6 +1405,10 @@ impl ModelType {
 
             // ----- Preferred Networks -----
             ModelType::Plamo2 => ("PLaMo 2 (Mamba + attention hybrid)", "PLaMo"),
+            ModelType::Plamo3 => (
+                "PLaMo 3 (sliding + full attention hybrid, YaRN full layers)",
+                "PLaMo",
+            ),
             ModelType::Plamo2VLM => (
                 "PLaMo 2.1 VL (SigLIP tiles + MLP adapter + PLaMo 2 hybrid)",
                 "Other VLM",
@@ -1431,12 +1470,24 @@ impl ModelType {
                 "nanochat (weightless RMSNorm, relu^2 MLP, softcapped logits)",
                 "Specialized",
             ),
+            ModelType::Talkie => (
+                "Talkie (weightless RMSNorm, negated RoPE, scalar gains)",
+                "Specialized",
+            ),
+            ModelType::Nanbeige => (
+                "Nanbeige4.2 (looped Llama decoder, per-loop KV caches)",
+                "Specialized",
+            ),
             ModelType::GptBigCode => (
                 "GPT-BigCode (StarCoder / SantaCoder, multi-query attention)",
                 "Specialized",
             ),
             ModelType::GptNeoX => (
                 "GPT-NeoX (EleutherAI Pythia, partial RoPE, parallel residual)",
+                "Specialized",
+            ),
+            ModelType::Lille130m => (
+                "Lille 130M (fused-QKV GQA, in-sublayer RMSNorm, traditional RoPE)",
                 "Specialized",
             ),
             ModelType::Helium => (
@@ -1716,6 +1767,7 @@ mod metadata_tests {
             Arcee,
             Klear,
             Kolibri1,
+            Spark25,
             Apertus,
             SeedOss,
             Granite,
@@ -1732,11 +1784,14 @@ mod metadata_tests {
             GptBigCode,
             GptNeoX,
             NanoChat,
+            Talkie,
+            Nanbeige,
             StarCoder2,
             Mellum,
             Laguna,
             Limite,
             Helium,
+            Lille130m,
             K2Horizon,
             TeleChat3,
             MiniCPM,
@@ -1762,6 +1817,7 @@ mod metadata_tests {
             Inkling2VLM,
             Plamo2,
             Plamo2VLM,
+            Plamo3,
             GraniteMoeHybrid,
             KimiLinear,
             KimiK3,
@@ -1903,6 +1959,10 @@ pub(crate) mod gemma4_tests;
 mod gemma4_ring_checkpoint_tests;
 
 #[cfg(test)]
+#[path = "gemma4_quantized_snapshot_tests.rs"]
+mod gemma4_quantized_snapshot_tests;
+
+#[cfg(test)]
 #[path = "llama4_helpers_tests.rs"]
 mod llama4_helpers_tests;
 
@@ -1917,6 +1977,10 @@ mod qwen_vl_position_tests;
 #[cfg(test)]
 #[path = "qwen3_5_tests.rs"]
 pub(crate) mod qwen3_5_tests;
+
+#[cfg(test)]
+#[path = "qwen3_5_mtp_yarn_tests.rs"]
+mod qwen3_5_mtp_yarn_tests;
 
 #[cfg(test)]
 #[path = "qwen3_5_checkpoint_tests.rs"]

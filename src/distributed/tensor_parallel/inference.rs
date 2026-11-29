@@ -289,6 +289,10 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // stacked experts under `mlp.switch_mlp` and rotating sliding caches.
         // This arm only keeps the dispatch table total.
         ModelType::Kolibri1 => "kolibri1",
+        // Not shardable by the generic transformer plan: the fused
+        // `q_k_v_proj`, the per-head `g_proj` gate and the rotating sliding
+        // caches are not in the shard rules. This arm only keeps the table total.
+        ModelType::Spark25 => "spark2_5",
         ModelType::Apertus => "apertus",
         ModelType::SeedOss => "seed_oss",
         ModelType::Granite => "granite",
@@ -316,6 +320,14 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // `c_q` / `c_k` / `c_v` key names have no shard rules, so the planner
         // rejects this string. It keeps the dispatch table total.
         ModelType::NanoChat => "nanochat",
+        // Talkie is not tensor-parallel enabled: its `attn_query` / `mlp_gate`
+        // key names and scalar gains have no shard rules, so the planner
+        // rejects this string. It keeps the dispatch table total.
+        ModelType::Talkie => "talkie",
+        // Nanbeige is not tensor-parallel enabled: its looped stack reuses
+        // every layer `num_loops` times with its own caches, which the shard
+        // planner does not model. It keeps the dispatch table total.
+        ModelType::Nanbeige => "nanbeige",
         // GPT-BigCode shares GPT-2's fused `c_attn` key names, and its
         // multi-query KV block cannot be split across ranks anyway, but this
         // string is not rejected here: `generate_shard_plan`'s architecture
@@ -361,6 +373,11 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // config through `to_llama3_args`, which is a change to how the runtime
         // builds its config and not something deserializing a key can deliver.
         ModelType::Helium => "helium",
+        // Lille 130M is not tensor-parallel enabled: its fused `qkv_proj`
+        // under `attention.` and the in-sublayer norm key names have no shard
+        // rules, so the planner rejects this string. It keeps the dispatch
+        // table total.
+        ModelType::Lille130m => "lille_130m",
         // Not "llama": the TP runtime parses `config.json` straight into
         // `llama3::ModelArgs` and would skip `K2HorizonConfig::validate`, so a
         // grouped-norm or MoE variant would shard and decode wrongly. The
@@ -402,6 +419,9 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // PLaMo 2.1 VL's text backbone is PLaMo 2; TP is refused for
         // VLM-kind models earlier, this keeps the dispatch table total.
         ModelType::Plamo2 | ModelType::Plamo2VLM => "plamo2",
+        // Not shardable by the generic transformer plan: packed qkv and
+        // rotating sliding caches. This arm only keeps the dispatch table total.
+        ModelType::Plamo3 => "plamo3",
         ModelType::GraniteMoeHybrid => "granitemoehybrid",
         ModelType::NemotronH => "nemotron_h",
         ModelType::NemotronHNanoOmniVLM => "nemotron_h_nano_omni",

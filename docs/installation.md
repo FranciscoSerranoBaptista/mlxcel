@@ -385,10 +385,27 @@ available on the deployment host, not only the runtime libraries:
   builds fall back to the build tree automatically. Without these headers the
   first quantized-model run fails with
   `cannot open source file "cute/numeric/numeric_types.hpp"`.
-- **CUDA toolkit headers** (`cuda_runtime.h` and friends) come from the host.
-  Install the CUDA toolkit and set `CUDA_HOME` (or `CUDA_PATH`) if it is not at
-  `/usr/local/cuda`. Without them the first NVRTC compile fails with
-  `cannot open source file` errors.
+- **CUDA toolkit headers** come from the host. Install the CUDA toolkit and set
+  `CUDA_HOME` (or `CUDA_PATH`) if it is not at `/usr/local/cuda`. Without them
+  the first NVRTC compile fails with `cannot open source file` errors. The JIT
+  reads only a few of them. With CUDA 13.0 on GB10 a cold-cache run opens
+  `cuda_fp16.h`, `cuda_bf16.h`, `cuda_fp8.h`, `cuda_fp6.h`, `cuda_fp4.h` (and
+  the `.hpp` files of the last three), `cuComplex.h`, `cuda_runtime_api.h` and
+  `vector_types.h`, and nothing else from the toolkit. All of these are in the
+  CUDA EULA's Attachment A ("CUDA Floating Point Type Headers" and "CUDA
+  Headers for Runtime Compilation"), so a host without the toolkit, such as a
+  slim container image, should need just the headers in
+  [`scripts/ci/nvrtc_header_allowlist.txt`](../scripts/ci/nvrtc_header_allowlist.txt)
+  in a directory `$CUDA_HOME/include`. That is compile-checked (below), and the
+  [CUDA container image](#cuda-container-image) ships only those headers: a
+  cold-cache Qwen3 run in it opened the same 11 and nothing else from the
+  toolkit ([record](benchmark_results/docker-cuda-smoke-gb10-2026-11-29.md)). The
+  kernels no longer need `cuda_runtime.h`, `cooperative_groups.h`,
+  `math_constants.h` or `mma.h`, which are not on that list. `scripts/ci/check_nvrtc_headers.py` compiles
+  every JIT kernel source against the listed headers alone and runs in the
+  release workflow; the record is
+  [`nvrtc-headers-gb10-2026-11-29.md`](benchmark_results/nvrtc-headers-gb10-2026-11-29.md).
+  It has run with NVRTC 13.0 on Linux aarch64 only.
 - **CUDA shared libraries** come from the host toolkit too. The binary links
   `cudart`, `cublas`, `cublasLt`, `cufft`, `cusolver`, `nvrtc` and cuDNN
   dynamically. cuSOLVER joined that list when the MLX pin moved to `81ba1c6a`
@@ -426,9 +443,29 @@ for user private groups on Ubuntu) creates group-writable directories, so
 release created them that way: `cuda-ptx` and `cuda-ptx/<mlx-commit>`, plus
 `~/.cache/mlxcel` itself when `MLXCEL_CACHE_DIR` is unset. Only directories you
 own are changed. Other write access is not something a `umask` leaves behind, so
-it is not repaired and stays refused with the notice, like a group-writable
-explicit `MLX_PTX_CACHE_DIR` or `MLXCEL_CACHE_DIR`, or a group-writable
-`~/.cache`.
+it is not repaired and stays refused with the notice.
+
+A directory mlxcel does not manage that its group can write (an explicit
+`MLX_PTX_CACHE_DIR` or `MLXCEL_CACHE_DIR`, `~/.cache`, a volume root with
+`fsGroup`) is accepted only when others cannot write it, the group is your
+process's own group, and that group is provably yours alone: local accounts
+only in `/etc/nsswitch.conf`, no other member in `/etc/group`, no other account
+in `/etc/passwd` with it as primary group (lablup/mlxcel#3503). Otherwise it is
+refused with the notice.
+
+In a container, the volume root is often root-owned and mode `0777`, or the
+image has no passwd entry for the uid, and neither can be fixed from inside a
+nonroot pod. Set `MLXCEL_CACHE_TRUSTED_ROOT` to the volume root (it may equal
+`MLXCEL_CACHE_DIR`): the root and what is above it are then not checked, and
+everything below it must be a real directory you own that no one else can
+write. Use it only where no other uid can write that root. Where that is not
+certain, put mlxcel one level down (`MLXCEL_CACHE_DIR=/cache/mlxcel` with
+`MLXCEL_CACHE_TRUSTED_ROOT=/cache`), so that no other directory of yours, the
+model store included, sits beside the cache directly in the root; see the
+variable's entry in [environment-variables.md](environment-variables.md) for
+what the opt-in gives up. The private-group rule above looks at the image's
+account files only, so do not give the pod's `fsGroup` or `runAsGroup` to a
+container that runs as another uid.
 
 `MLX_PTX_CACHE_DIR` and `MLXCEL_CACHE_DIR` must be absolute paths for this cache: a relative one would resolve against the current directory, which anyone can pick for you. The notice then reads `MLX_PTX_CACHE_DIR must be an absolute path, got "<value>"`, and nothing is created. On Windows, `\cache` and `C:cache` count as relative. `MLXCEL_CACHE_DIR` is not consulted when `MLX_PTX_CACHE_DIR` is set, and an empty value of either counts as unset.
 
@@ -439,6 +476,10 @@ Since lablup/mlxcel#2797 `mlxcel` and `mlxcel-server` on Windows use `.cache\mlx
 A `..` in `MLX_PTX_CACHE_DIR` is resolved before any directory is created. A cache entry (`.ptx` or `.txt`) is used only if it is a regular file, not a symlink, owned by you or by root with no group or other write access; otherwise the kernel is compiled again and the entry is replaced. Entries that an earlier release wrote under a `umask` of `002` are therefore recompiled once.
 
 Entries from the earlier flat layout directly under the cache root are no longer read. Publish temporaries are created with `O_EXCL` and `O_NOFOLLOW`, and ones older than an hour are swept.
+
+### CUDA container image
+
+The release workflow publishes `ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13` (and a `-debug` variant) for `linux/amd64` and `linux/arm64`, built from [`docker/Dockerfile.cuda`](../docker/Dockerfile.cuda), and the Helm chart `oci://ghcr.io/lablup/charts/mlxcel`. [Running mlxcel in Docker](docker.md) covers the tags, GPU host requirements, volumes and the kernel cache trust rules, health, shutdown, API keys and building the image yourself; [Running mlxcel on Kubernetes](kubernetes.md) covers the chart. Both list what has and has not been validated.
 
 ### C++ ISA baseline (`MLXCEL_CXX_MARCH`)
 
@@ -639,7 +680,7 @@ This writes `dist\mlxcel-cuda-runtime-<version>-win-<x64|arm64>.zip`:
   sub-libraries (for CUDA 13.4 and cuDNN 9.27), and the build's OpenBLAS DLL.
   `bin\` is the runtime directory.
 - `include\` holds the headers the NVRTC kernel compiler needs: the CUDA
-  headers the JIT kernels reach (`cuda_fp16.h`, `cooperative_groups.h`, ...),
+  headers the JIT kernels reach (`cuda_fp16.h`, `cuda_bf16.h`, `cuComplex.h`, ...),
   CCCL (`include\cccl`, the release the build fetched) and CUTLASS (`cute\`,
   `cutlass\`). The binaries use it when it sits in or beside the runtime
   directory.
@@ -679,11 +720,17 @@ Notes:
   no license file, so pass `LICENSE` from the matching `NVIDIA/cccl` release
   tag with `--cccl-license`.
 - Headers and redistribution. The CUDA EULA (Attachment A) lists the CUDA
-  DLLs above and some headers (`cuda_fp16.h`, `cuda_bf16.h`, `cuda_fp8.h`,
-  `cuda_runtime_api.h`, `vector_types.h`, ...) as redistributable, but not
-  every header the JIT kernels include (`cooperative_groups.h`,
-  `math_constants.h`, `cuda_runtime.h`, `mma.h`, `driver_types.h`, ...). The bundle is meant for your own
-  machines; confirm the terms with NVIDIA before publishing one.
+  DLLs above and the headers the JIT kernels include (`cuda_fp16.h`,
+  `cuda_bf16.h`, `cuda_fp8.h`, `cuComplex.h`, `cuda_runtime_api.h`,
+  `vector_types.h`, ...) as redistributable. The kernels no longer include
+  `cooperative_groups.h`, `math_constants.h`, `cuda_runtime.h` or `mma.h`, and
+  the bundle no longer copies them. It still copies six headers Attachment A
+  does not list (`builtin_types.h`, `cuda_device_runtime_api.h`,
+  `driver_types.h`, `surface_types.h`, `texture_types.h`,
+  `vector_functions.hpp`): NVRTC on Linux compiles every kernel without them,
+  and they stay until the same check has run with NVRTC on Windows. The bundle
+  is meant for your own machines; confirm the terms with NVIDIA before
+  publishing one.
 - `CUDA_HOME` outranks the bundle's headers; `CUDA_PATH`, which the CUDA
   installer sets machine-wide, does not.
 - The runtime directory, the bundle's `include\` and the folder holding
@@ -1267,7 +1314,13 @@ when you own them: `<arch>`, `<version>`, `hsaco`, plus `~/.cache/mlxcel` itself
 when `MLXCEL_CACHE_DIR` is unset. A directory that is other-writable is not repaired
 and is refused. A group-writable explicit `MLX_HSACO_CACHE_DIR` or
 `MLXCEL_CACHE_DIR`, or a group-writable `~/.cache`, is left as it is and still
-refused.
+refused, unless only its group can write it and that group is provably yours
+alone, by the rule and with the limit of the CUDA cache above (lablup/mlxcel#3527).
+On a container volume whose root you cannot make private, `MLXCEL_CACHE_TRUSTED_ROOT`
+works for this cache as it does for the CUDA one: set it to the volume root and put
+mlxcel one level down (`MLXCEL_CACHE_DIR=/cache/mlxcel` with
+`MLXCEL_CACHE_TRUSTED_ROOT=/cache`); everything below the root must then be a real
+directory you own that no one else can write, and is never repaired.
 
 A cache entry (`.hsaco`, `.txt` or `.hip`) is used only if it is a regular file,
 not a symlink, owned by you or by root with no group or other write access, and

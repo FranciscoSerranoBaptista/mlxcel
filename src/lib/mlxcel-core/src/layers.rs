@@ -1037,13 +1037,22 @@ pub(crate) const FUSED_ROPE_APPEND_DEFAULT: bool = cfg!(feature = "rocm");
 /// environment per decode step would put a `getenv` on the hot path, and the
 /// switch is not meant to change mid-run.
 ///
-/// Greedy temp-0 output is not guaranteed byte-identical to the unfused path
-/// over long generation. The two differ only by the rounding of the residual
-/// sum feeding the sum of squares (see `fused_norm.cpp`), which is far below
-/// the argmax-flip scale, but a near-tie argmax can still land on the other
-/// side. That is a tie-break difference, not a regression. The ROCm HIP port
-/// (#2063) measured byte-identical to the ROCm graph instead: every on/off
-/// logit-trace pair in its results page matched.
+/// On CUDA and ROCm the fused kernel is byte-identical to the unfused
+/// `add` + `fast_rms_norm` pair, so greedy temp-0 output does not depend on
+/// this switch. Both ports copy the launch geometry of the backend's own
+/// `rms_norm`, which fixes the fp32 summation order of the sum of squares:
+/// the ROCm HIP port since #2063 (every on/off logit-trace pair in its results
+/// page matched), the CUDA port since #3510 (`fused_norm_cuda.h`; pinned by
+/// `fused_norm_parity_tests/cuda_byte_identity.rs` for every dtype pair and
+/// row width, and on GB10 `llama-3.2-1b-instruct-bf16` gives the same token
+/// digest with the fusion on and off). Before #3510 the CUDA kernel summed in
+/// another order and an exact logit tie could break the other way (#3501,
+/// `docs/benchmark_results/issue-3501-fused-norm-divergence-gb10-2026-11-28/`).
+///
+/// On Metal the two are not guaranteed byte-identical over long generation:
+/// that kernel sizes its threadgroup from the row and agrees with the graph
+/// within the per-dtype budget of `fused_norm_parity_tests`, so a near-tie
+/// argmax can land on the other side.
 pub fn fused_add_rmsnorm_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1261,8 +1270,9 @@ fn gpu_port_available(ported: &std::sync::OnceLock<()>, predicate: fn() -> bool)
 /// The launcher throws on a contract violation rather than returning an error,
 /// and an exception crossing the cxx boundary is not recoverable, so the
 /// eligibility test lives here and the fused branch is only taken when the
-/// launcher cannot throw: matching shapes and dtypes, a 1-D weight whose length
-/// is the trailing dimension, and a backend that has a port of this kernel on
+/// launcher cannot throw: matching shapes and dtypes, activations and a weight
+/// in f32, f16 or bf16, a 1-D weight whose length is the trailing dimension,
+/// and a backend that has a port of this kernel on
 /// the current default device (false on a CPU-only build and on the CPU device
 /// of a GPU build).
 ///
@@ -1271,8 +1281,33 @@ fn gpu_port_available(ported: &std::sync::OnceLock<()>, predicate: fn() -> bool)
 /// declaration `Result`, so that case is recoverable. The check stays here
 /// anyway, because deciding before building the call is cheaper than letting
 /// the launcher refuse, and because the other classes still cannot be.
-fn fused_add_rms_norm_eligible(delta: &MlxArray, residual: &MlxArray, weight: &MlxArray) -> bool {
-    if !fused_add_rms_norm_backend_available() || ffi::array_ndim(weight) != 1 {
+pub(crate) fn fused_add_rms_norm_eligible(
+    delta: &MlxArray,
+    residual: &MlxArray,
+    weight: &MlxArray,
+) -> bool {
+    fused_add_rms_norm_backend_available()
+        && fused_add_rms_norm_inputs_eligible(delta, residual, weight)
+}
+
+/// The dtypes the fused kernel is written for, activation and weight alike
+/// (#3518). The launcher refuses any other (an integer, f64, complex), which
+/// then takes the graph path and whatever `fast::rms_norm` makes of it.
+fn fused_norm_dtype(dtype: i32) -> bool {
+    matches!(
+        dtype,
+        crate::dtype::FLOAT32 | crate::dtype::FLOAT16 | crate::dtype::BFLOAT16
+    )
+}
+
+/// The input half of [`fused_add_rms_norm_eligible`]: every contract the
+/// launcher throws on, with no backend or device question in it.
+pub(crate) fn fused_add_rms_norm_inputs_eligible(
+    delta: &MlxArray,
+    residual: &MlxArray,
+    weight: &MlxArray,
+) -> bool {
+    if ffi::array_ndim(weight) != 1 {
         return false;
     }
     let d_shape = ffi::array_shape(delta);
@@ -1286,6 +1321,8 @@ fn fused_add_rms_norm_eligible(delta: &MlxArray, residual: &MlxArray, weight: &M
         && ffi::array_shape(weight)[0] == trailing
         && ffi::array_shape(residual) == d_shape
         && ffi::array_dtype(delta) == ffi::array_dtype(residual)
+        && fused_norm_dtype(ffi::array_dtype(delta))
+        && fused_norm_dtype(ffi::array_dtype(weight))
 }
 
 /// Destination layout for the fused RoPE + KV-append kernel (#905).
@@ -2615,8 +2652,9 @@ pub struct QuantizedTensorShapes<'a> {
 ///
 /// Used by: [`validate_quantized_packing`],
 ///          [`UnifiedLinear::from_weights_with_mode`], SwitchLayers
-///          (`SwitchLinear::from_stacked_parts`) and Raon1MiniQuant
-///          (`check_scales_match_weight`)
+///          (`SwitchLinear::from_stacked_parts`), Raon1MiniQuant
+///          (`check_scales_match_weight`) and Lille130mShapes
+///          (`check_packing`, which also covers the quantized embedding)
 pub fn check_scales_leading_axes(
     label: &str,
     weight_shape: &[i32],
@@ -5071,7 +5109,7 @@ pub fn compiled_swiglu_mlp_fp16(
 /// differing layouts, or a ModelOpt per-tensor `global_scale` the kernel has
 /// no argument for), so callers can preserve their existing fallback path.
 ///
-/// Used by: SmolLM3, StableLM, Exaone4 and Jamba
+/// Used by: SmolLM3, StableLM, Exaone4, Jamba, Talkie and Lille130m
 pub fn compiled_swiglu_mlp(
     x: &MlxArray,
     gate_proj: &UnifiedLinear,

@@ -487,8 +487,9 @@ impl MlxcelTokenizer {
     /// `TokenizerWrapper.__init__`.  Recognizes:
     ///
     /// * **Single-token think pairs** — `<think>` / `</think>` (Qwen3.x,
-    ///   Exaone4, Hunyuan, GLM4, Nemotron-H, …) and
-    ///   `<longcat_think>` / `</longcat_think>`.
+    ///   Exaone4, Hunyuan, GLM4, Nemotron-H, …),
+    ///   `<longcat_think>` / `</longcat_think>` and the Mistral reasoning
+    ///   pair `[THINK]` / `[/THINK]` (mlx-lm#1974).
     /// * **Multi-token think pair** — `<|channel>thought` (open) /
     ///   `<channel|>` (close), used by Gemma 4 and any future model that
     ///   adopts the same channel-priming convention.  The `thought`
@@ -515,16 +516,67 @@ impl MlxcelTokenizer {
     /// peeling.  [`ThinkingMarkers::has_thinking`] is the canonical
     /// predicate for "is this a thinking model".
     ///
-    /// Used by: `server::chat_template::ChatTemplateProcessor`
-    /// (default for the `enable_thinking` Jinja kwarg),
-    /// `server::tool_calls::stream_filter` (future hookup for token-id
-    /// based marker detection on top of today's text-based scan).
+    /// This is the vocabulary-only form: it never sees a chat template, so it
+    /// misses a checkpoint whose template writes `<think>` as text. Callers
+    /// that hold the template use [`Self::infer_thinking_markers_with_template`].
+    ///
+    /// Used by: `server::startup::load_chat_front` (to log whether the markers
+    /// came from the vocabulary or the template), and the tokenizer and
+    /// K2-Horizon / Hy4 reasoning tests. It is
+    /// [`Self::infer_thinking_markers_with_template`] with no template.
     ///
     /// Note: `server::thinking_budget::resolve_thinking_token_ids` currently
     /// uses bare `<|channel>` / `<channel|>` single-token IDs directly rather
     /// than consuming this method.  Migrating it to use the multi-token
     /// sequences returned here is a separate follow-up task.
     pub fn infer_thinking_markers(&self) -> ThinkingMarkers {
+        self.infer_thinking_markers_with_template(None)
+    }
+
+    /// [`Self::infer_thinking_markers`] with the chat template as a last
+    /// resort, mirroring mlx-lm's `_infer_thinking` after mlx-lm#1974.
+    ///
+    /// The vocabulary result wins whenever it names a pair. Otherwise, when
+    /// `template` contains the text `<think>`, the markers are `<think>` /
+    /// `</think>` with whatever id sequences the tokenizer encodes them to
+    /// (several ids each when they are not added tokens). An empty encoding
+    /// falls through to the empty default, as the Gemma 4 branch does.
+    ///
+    /// The fallback makes [`ThinkingMarkers::has_thinking`] true for a
+    /// checkpoint whose template writes `<think>` without a vocabulary token,
+    /// so `server::chat_front::apply_thinking_default` turns its thinking
+    /// default on. That is upstream's behavior; `server::startup` logs the
+    /// marker source once.
+    ///
+    /// Used by: `server::chat_front::apply_thinking_default` (the
+    /// `enable_thinking` default), `server::startup::load_chat_front` (the
+    /// startup log), `server::state::AppState` (primed-open detection and the
+    /// reasoning filters of every route), `server::router_front` (the
+    /// disaggregated router's chat preparation) and `commands::generate`
+    /// (the CLI reasoning filter).
+    pub fn infer_thinking_markers_with_template(&self, template: Option<&str>) -> ThinkingMarkers {
+        let markers = self.infer_vocab_thinking_markers();
+        if markers.has_thinking() {
+            return markers;
+        }
+        if template.is_some_and(|t| t.contains("<think>")) {
+            let encode = |marker: &str| self.encode(marker, false).unwrap_or_default();
+            let start_tokens = encode("<think>");
+            let end_tokens = encode("</think>");
+            if !start_tokens.is_empty() && !end_tokens.is_empty() {
+                return ThinkingMarkers {
+                    think_start: Some("<think>".to_string()),
+                    think_end: Some("</think>".to_string()),
+                    think_start_tokens: Some(start_tokens),
+                    think_end_tokens: Some(end_tokens),
+                    ..ThinkingMarkers::default()
+                };
+            }
+        }
+        markers
+    }
+
+    fn infer_vocab_thinking_markers(&self) -> ThinkingMarkers {
         // Kimi K3 has no HF vocabulary to probe: its reasoning and tool-call
         // spans are XTML tags built from control tokens, so the markers are
         // synthesized from the control ids plus the encoded tag name. Giving
@@ -550,6 +602,9 @@ impl MlxcelTokenizer {
             // Tencent Hy4 (#2354): every structural tag carries the template's
             // `:opensource` suffix.
             ("<think:opensource>", "</think:opensource>"),
+            // Mistral reasoning checkpoints (Magistral, Ministral reasoning):
+            // added tokens, after `<longcat_think>` as in mlx-lm#1974.
+            ("[THINK]", "[/THINK]"),
         ];
         for (start, end) in SINGLE_TOKEN_PAIRS {
             if let (Some(open_id), Some(close_id)) = (hf.token_to_id(start), hf.token_to_id(end)) {
@@ -1203,6 +1258,7 @@ fn build_plamo_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
     // so `byte_fallback` can resolve them, matching the Python tokenizer, which
     // keeps every entry addressable by id.
     let mut vocab: Vec<serde_json::Value> = Vec::new();
+    let mut control_tokens: Vec<(u32, String)> = Vec::new();
     for (idx, line) in reader.lines().enumerate() {
         let line = line
             .map_err(|e| anyhow::anyhow!("Failed to read {:?} line {}: {}", jsonl_path, idx, e))?;
@@ -1242,6 +1298,11 @@ fn build_plamo_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
                 line
             )
         })?;
+        // `CONTROL` rows (PLaMo 3's `<|plamo:msg|>` = 19, `<|plamo:tag|>` = 16,
+        // ...; PLaMo 2's reserved range) become special added tokens below.
+        if entry.get(2).and_then(|v| v.as_str()) == Some("CONTROL") {
+            control_tokens.push((vocab.len() as u32, token.to_string()));
+        }
         vocab.push(serde_json::json!([token, score]));
     }
 
@@ -1259,11 +1320,23 @@ fn build_plamo_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
         plamo_added_token(2, "<|plamo:eos|>"),
         plamo_added_token(3, "<|plamo:pad|>"),
     ];
+    // Every `CONTROL` row is a whole-string special token: the reference
+    // scores them 0.0, so its Viterbi pass already encodes each as its single
+    // id, and registering them makes `skip_special_tokens` drop them and the
+    // chat stop id (`<|plamo:tag|>`) decode as a control marker. The four
+    // fixed specials above are not repeated.
+    added_tokens.extend(
+        control_tokens
+            .iter()
+            .filter(|(id, _)| *id > 3)
+            .map(|(id, content)| plamo_added_token(*id, content)),
+    );
     added_tokens.extend(
         extra_tokens
             .iter()
             .map(|(id, content)| plamo_added_token(*id, content)),
     );
+    let pre_tokenizer = plamo3_pre_tokenizer(model_path)?;
 
     // Raw text in, raw text out: no normalizer and no pre-tokenizer (PLaMo
     // tokens carry literal spaces, e.g. " of"/"  ", not SentencePiece `_`
@@ -1274,7 +1347,7 @@ fn build_plamo_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
         "padding": null,
         "added_tokens": added_tokens,
         "normalizer": null,
-        "pre_tokenizer": null,
+        "pre_tokenizer": pre_tokenizer,
         "post_processor": null,
         "decoder": {"type": "ByteFallback"},
         "model": {
@@ -1307,6 +1380,74 @@ fn build_plamo_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
         }
     }
     Ok(tokenizer)
+}
+
+/// Largest `break_around_*_threshold` accepted from `tokenizer_config.json`
+/// (shipped checkpoints use 4 and 2).
+const PLAMO3_MAX_BREAK_THRESHOLD: u64 = 256;
+
+/// The boundary splits `Plamo3Tokenizer` inserts before its Unigram pass, as
+/// a `tokenizers` pre-tokenizer, or `null` for any other PLaMo tokenizer.
+///
+/// `tokenization_plamo.py` (PLaMo 3) surrounds three kinds of span with a
+/// private-use boundary character the Viterbi pass cannot cross, in this
+/// order: every `<|plamo:...|>` string (64 characters at most), then runs of
+/// one character repeated `break_around_repeated_chars_threshold` times or
+/// more, then runs of at least `break_around_consecutive_spaces_threshold`
+/// spaces (both from `tokenizer_config.json`; a missing threshold disables its
+/// split). Two isolated `Split` steps reproduce those sequential
+/// substitutions: each piece is then encoded on its own, exactly as a span
+/// between two boundaries is. PLaMo 2's tokenizer has none of this, so it is
+/// keyed on `tokenizer_class == "Plamo3Tokenizer"` and PLaMo 2 keeps no
+/// pre-tokenizer.
+///
+/// A threshold above [`PLAMO3_MAX_BREAK_THRESHOLD`] is an error, not a clamp:
+/// the repeated-character pattern `(.)\1{n-1,}` backtracks quadratically on
+/// long runs, so an unbounded `tokenizer_config.json` value is a denial of
+/// service against the tokenizer.
+///
+/// Used by: `build_plamo_tokenizer`.
+fn plamo3_pre_tokenizer(model_path: &Path) -> Result<serde_json::Value> {
+    let Some(config) = std::fs::read_to_string(model_path.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    else {
+        return Ok(serde_json::Value::Null);
+    };
+    if config.get("tokenizer_class").and_then(|v| v.as_str()) != Some("Plamo3Tokenizer") {
+        return Ok(serde_json::Value::Null);
+    }
+    let threshold = |key: &str| -> Result<Option<u64>> {
+        let Some(n) = config.get(key).and_then(|v| v.as_u64()) else {
+            return Ok(None);
+        };
+        if n > PLAMO3_MAX_BREAK_THRESHOLD {
+            anyhow::bail!(
+                "tokenizer_config.json {key} = {n} exceeds the maximum of {PLAMO3_MAX_BREAK_THRESHOLD}"
+            );
+        }
+        Ok(Some(n).filter(|&n| n >= 1))
+    };
+    let split = |pattern: String| {
+        serde_json::json!({
+            "type": "Split",
+            "pattern": {"Regex": pattern},
+            "behavior": "Isolated",
+            "invert": false,
+        })
+    };
+    let mut steps = vec![split(r"<\|plamo:[^|\s]{0,64}\|>".to_string())];
+    let mut runs = Vec::new();
+    if let Some(n) = threshold("break_around_repeated_chars_threshold")? {
+        runs.push(format!(r"(.)\1{{{},}}", n - 1));
+    }
+    if let Some(n) = threshold("break_around_consecutive_spaces_threshold")? {
+        runs.push(format!(" {{{n},}}"));
+    }
+    if !runs.is_empty() {
+        steps.push(split(runs.join("|")));
+    }
+    Ok(serde_json::json!({"type": "Sequence", "pretokenizers": steps}))
 }
 
 /// Added tokens a PLaMo checkpoint declares beyond its `tokenizer.jsonl`
@@ -1997,6 +2138,13 @@ pub fn load_tokenizer(model_path: &Path) -> Result<MlxcelTokenizer> {
 
 #[cfg(test)]
 mod contains_id_tests;
+
+#[cfg(test)]
+#[path = "plamo3_tokenizer_tests.rs"]
+mod plamo3_tokenizer_tests;
+
+#[cfg(test)]
+mod thinking_markers_tests;
 
 #[cfg(test)]
 mod tests {

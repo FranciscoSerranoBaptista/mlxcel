@@ -352,6 +352,46 @@ fn muse_glimmer_model_type_is_detected() {
     fs::remove_dir_all(model_dir).unwrap();
 }
 
+/// `microsoft/Mage-VL-Cowork` is a Mage-VL checkpoint that declares
+/// `model_type: "llava_onevision2"` at the top level and in its vision
+/// config (mlx-vlm#2636).
+#[test]
+fn llava_onevision2_detects_as_mage_vl() {
+    let model_dir = temp_path("llava_onevision2");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        r#"{
+            "model_type": "llava_onevision2",
+            "image_token_id": 151655,
+            "text_config": {
+                "model_type": "qwen3",
+                "hidden_size": 2560,
+                "num_hidden_layers": 36,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 151936
+            },
+            "vision_config": {
+                "model_type": "llava_onevision2",
+                "hidden_size": 1024,
+                "num_attention_heads": 16,
+                "num_hidden_layers": 24,
+                "patch_size": 16,
+                "temporal_patch_size": 1,
+                "layer_norm_type": "layer_norm"
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let detected = super::detection::get_model_type(&model_dir).unwrap();
+    assert_eq!(detected, ModelType::MageVLM);
+
+    fs::remove_dir_all(model_dir).unwrap();
+}
+
 #[test]
 fn gpt2_model_type_is_detected() {
     // GPT-2 configs use the original OpenAI field names (`n_embd` / `n_head` /
@@ -1438,6 +1478,20 @@ fn dflash_drafter_is_rejected_on_either_marker_alone() {
             "dspark_architecture_only",
             r#"{"architectures": ["Lfm2DSparkDraftModel"], "model_type": "qwen3"}"#,
         ),
+        // The OpenBMB DSpark drafters (issue #3261) declare `model_type:
+        // qwen3` and no `dflash_config`; without their architecture marker
+        // the directory would route to `Qwen3Model::load`.
+        (
+            "openbmb_dspark_architecture_only",
+            r#"{"architectures": ["Qwen3DSparkModel"], "model_type": "qwen3"}"#,
+        ),
+        // The Red Hat Speculators DSpark drafters keep `model_type` under
+        // `transformer_layer_config` and are marked at the root.
+        (
+            "speculators_dspark_marker",
+            r#"{"architectures": ["DSparkDraftModel"], "speculators_model_type": "dspark",
+                "transformer_layer_config": {"model_type": "qwen3"}}"#,
+        ),
     ] {
         let model_dir = temp_path(name);
         fs::create_dir_all(&model_dir).unwrap();
@@ -2340,6 +2394,70 @@ fn nanochat_model_type_is_detected() {
     fs::remove_dir_all(model_dir).unwrap();
 }
 
+#[test]
+fn talkie_model_type_is_detected() {
+    // Talkie declares `TalkieForCausalLM` with a Llama-like config, so
+    // detection must key off `model_type` alone.
+    let model_dir = temp_path("talkie_text");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        r#"{
+            "model_type": "talkie",
+            "architectures": ["TalkieForCausalLM"],
+            "hidden_size": 5120,
+            "head_dim": 128,
+            "num_attention_heads": 40,
+            "num_hidden_layers": 40,
+            "intermediate_size": 13696,
+            "vocab_size": 65540,
+            "rope_theta": 1000000.0,
+            "eos_token_id": [65535, 65536]
+        }"#,
+    )
+    .unwrap();
+
+    let detected = super::detection::get_model_type(&model_dir).unwrap();
+    assert_eq!(detected, ModelType::Talkie);
+
+    fs::remove_dir_all(model_dir).unwrap();
+}
+
+#[test]
+fn lille_130m_model_type_is_detected() {
+    // The published `model_type` has a hyphen; the underscore spelling is
+    // accepted too, and `LilleForCausalLM` is not consulted.
+    for (name, model_type) in [
+        ("lille_hyphen", "lille-130m"),
+        ("lille_underscore", "lille_130m"),
+        ("lille_upper", "Lille-130M"),
+    ] {
+        let model_dir = temp_path(name);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join("config.json"),
+            format!(
+                r#"{{
+                    "model_type": "{model_type}",
+                    "architectures": ["LilleForCausalLM"],
+                    "n_embd": 640,
+                    "n_head": 10,
+                    "n_kv_heads": 2,
+                    "n_layer": 24,
+                    "vocab_size": 32768,
+                    "block_size": 512
+                }}"#
+            ),
+        )
+        .unwrap();
+
+        let detected = super::detection::get_model_type(&model_dir).unwrap();
+        assert_eq!(detected, ModelType::Lille130m, "{model_type}");
+
+        fs::remove_dir_all(model_dir).unwrap();
+    }
+}
+
 /// Write `config` to a fresh model dir and detect it.
 fn detect_config(name: &str, config: serde_json::Value) -> ModelType {
     let model_dir = temp_path(name);
@@ -2579,6 +2697,47 @@ fn clef_is_refused_with_the_decision_entry_points() {
     );
 }
 
+/// Laya is a decision model: `mlxcel generate` names the decision entry
+/// points instead of the generic unsupported-type error (#2363).
+#[test]
+fn laya_is_refused_with_the_decision_entry_points() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("config.json"),
+        r#"{"model_type": "laya", "head_layers": 2}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(directory.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "laya is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model`"
+        ),
+        "{error}"
+    );
+}
+
+/// d1-omni is a decision model too (#2368).
+#[test]
+fn d1_omni_is_refused_with_the_decision_entry_points() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("config.json"),
+        r#"{"model_type": "d1_omni", "architectures": ["D1OmniModel"]}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(directory.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "d1_omni is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model`"
+        ),
+        "{error}"
+    );
+}
+
 #[test]
 fn longcat_flash_sparse_is_detected_with_and_without_model_type() {
     // The original `meituan-longcat/LongCat-Flash-Lite-Sparse` config omits
@@ -2620,5 +2779,36 @@ fn longcat_flash_sparse_is_detected_with_and_without_model_type() {
     .unwrap();
     let err = super::detection::get_model_type(&model_dir).unwrap_err();
     assert!(err.to_string().contains("model_type"), "{err}");
+    fs::remove_dir_all(model_dir).unwrap();
+}
+
+#[test]
+fn nanbeige_model_type_is_detected() {
+    // Nanbeige4.2 is a Llama-shaped config plus loop fields; detection must
+    // route it to the looped decoder, not to plain Llama.
+    let model_dir = temp_path("nanbeige_text");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        r#"{
+            "model_type": "nanbeige",
+            "architectures": ["NanbeigeForCausalLM"],
+            "hidden_size": 3072,
+            "head_dim": 128,
+            "num_attention_heads": 48,
+            "num_key_value_heads": 8,
+            "num_hidden_layers": 22,
+            "intermediate_size": 10752,
+            "vocab_size": 166144,
+            "num_loops": 2,
+            "loop_loss_weights": [],
+            "enable_depth_attention": null
+        }"#,
+    )
+    .unwrap();
+
+    let detected = super::detection::get_model_type(&model_dir).unwrap();
+    assert_eq!(detected, ModelType::Nanbeige);
+
     fs::remove_dir_all(model_dir).unwrap();
 }

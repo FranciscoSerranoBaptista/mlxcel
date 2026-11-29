@@ -196,6 +196,7 @@ fn main() {
         // #123). Reads scattered KV blocks out of the global pool via a block
         // table with no separate gather copy; the gather-then-SDPA path stays
         // the correctness reference and fallback.
+        .file("../mlxcelverse/kernels/turbo_packed_attention.cpp")
         .file("../mlxcelverse/kernels/paged_attention.cpp")
         // Paged-attention decode v2 (#898): CSR page table plus cross-CTA
         // split-KV in `paged_attention_v2.cpp`, and the variable-length
@@ -479,7 +480,6 @@ fn main() {
     println!("cargo:rerun-if-changed=metal/fused_attention_metal4.metal");
     println!("cargo:rerun-if-changed=../mlxcelverse/CMakeLists.txt");
     println!("cargo:rerun-if-changed=../mlxcelverse/overlays/core");
-    println!("cargo:rerun-if-changed=../mlxcelverse/overlays/cpu");
     println!("cargo:rerun-if-changed=../mlxcelverse/overlays/metal");
     println!("cargo:rerun-if-changed=../mlxcelverse/overlays/cuda");
     println!("cargo:rerun-if-changed=../mlxcelverse/overlays/rocm");
@@ -500,6 +500,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/turbo4_delegated_sdpa.cpp");
     // Fused paged-attention decode kernel launcher (#123).
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/paged_attention.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/turbo_packed_attention.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/turbo_packed_attention.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/paged_attention.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/paged_attention.metal");
     // HIP bodies of the three paged-attention kernels (#2068).
@@ -518,6 +520,7 @@ fn main() {
     // Fused residual-add RMSNorm and fused RoPE + KV-append kernel launchers (#905).
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm_cuda.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm_hip.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm_oxide.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm_oxide.cpp");

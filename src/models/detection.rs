@@ -44,12 +44,14 @@ use super::sanitize::sanitize_config_json;
 fn dflash_drafter_not_standalone_error(model_path: &Path) -> anyhow::Error {
     anyhow::anyhow!(
         "{path} is a DFlash-family speculative drafter checkpoint (Qwen 3.5 DFlash, \
-         LFM2 DSpark, Muse Glimmer assistant or Laguna DFlash), not a standalone model. \
+         LFM2 DSpark, a Speculators or OpenBMB DSpark drafter, Muse Glimmer assistant or \
+         Laguna DFlash), not a standalone model. \
          Its config.json declares the DFlashDraftModel, Lfm2DSparkDraftModel, \
-         MuseGlimmerAssistantModel or DFlashLagunaForCausalLM architecture and/or a \
-         dflash_config block, and \
-         its weights carry no embed_tokens and no lm_head because such a drafter \
-         borrows both from the target model when it binds. Pass a full model to -m, \
+         Qwen3DSparkModel, MuseGlimmerAssistantModel or DFlashLagunaForCausalLM \
+         architecture, `speculators_model_type: dspark` and/or a dflash_config block, and \
+         its weights are a draft backbone that reads the target's residual streams (most \
+         such drafters also carry no embed_tokens and no lm_head, borrowing both from the \
+         target model when they bind). Pass a full model to -m, \
          and pass this directory to --draft-model on `mlxcel-server` to use it as a \
          drafter.",
         path = model_path.display(),
@@ -1070,6 +1072,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // every published checkpoint.
         "klear" => Ok(ModelType::Klear),
         "kolibri1" => Ok(ModelType::Kolibri1),
+        "spark2_5" => Ok(ModelType::Spark25),
         "apertus" => Ok(ModelType::Apertus),
         "seed_oss" => Ok(ModelType::SeedOss),
         "granite" => Ok(ModelType::Granite),
@@ -1082,9 +1085,12 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "openelm" => Ok(ModelType::OpenElm),
         "gpt2" => Ok(ModelType::Gpt2),
         "nanochat" => Ok(ModelType::NanoChat),
+        "talkie" => Ok(ModelType::Talkie),
+        "nanbeige" => Ok(ModelType::Nanbeige),
         "gpt_bigcode" => Ok(ModelType::GptBigCode),
         "gpt_neox" => Ok(ModelType::GptNeoX),
         "helium" => Ok(ModelType::Helium),
+        "lille-130m" | "lille_130m" => Ok(ModelType::Lille130m),
         "k2_horizon" => Ok(ModelType::K2Horizon),
         "telechat3" => Ok(ModelType::TeleChat3),
         "starcoder2" => Ok(ModelType::StarCoder2),
@@ -1131,6 +1137,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         }
         "plamo2" => Ok(ModelType::Plamo2),
         "plamo2vl" => Ok(ModelType::Plamo2VLM),
+        "plamo3" => Ok(ModelType::Plamo3),
         "granitemoehybrid" => Ok(ModelType::GraniteMoeHybrid),
         // Nemotron VoiceChat nests a `nemotron_h` text_config; the top-level
         // type must win before any text_config fallback routes it to NemotronH.
@@ -1218,8 +1225,9 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // the loader drops the tower via `vlm_has_vision` (the Qwen2-VL-family
         // convention of #1367): the decoder config is nested under
         // `text_config` with `language_model.*` keys, which the flat `qwen3`
-        // text route cannot read.
-        "mage_vl" => Ok(ModelType::MageVLM),
+        // text route cannot read. Mage-VL-Cowork, the computer-use release
+        // with the same tower and decoder, declares `llava_onevision2`.
+        "mage_vl" | "llava_onevision2" => Ok(ModelType::MageVLM),
         // GOT-OCR 2.0 declares `model_type: "GOT"` in upper case; the
         // normalization above lowercases it before this match.
         "got" => Ok(ModelType::GotOcrVLM),
@@ -1297,6 +1305,18 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // VLM and never generates: `decision::loader` serves it (#2365).
         "clef" => Err(anyhow::anyhow!(
             "clef is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model` (checkpoint {})",
+            model_path.display()
+        )),
+        // Laya scores option markers with a decision head over a ModernBERT
+        // encoder and never generates: `decision::loader` serves it (#2363).
+        "laya" => Err(anyhow::anyhow!(
+            "laya is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model` (checkpoint {})",
+            model_path.display()
+        )),
+        // d1-omni scores option markers over a bidirectional LFM2 trunk with
+        // an image or audio prefix and never generates (#2368).
+        "d1_omni" => Err(anyhow::anyhow!(
+            "d1_omni is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model` (checkpoint {})",
             model_path.display()
         )),
         // A split-out MTP drafter (`gemma4_assistant`, `gemma4_unified_assistant`,

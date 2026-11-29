@@ -794,6 +794,43 @@ mod ffi {
             hyper: &MlxArray,
         ) -> UniquePtr<MlxArray>;
 
+        /// One Raon_mHC site of a decode step up to the branch input, as one
+        /// compiled graph (issue #3458): the selector scaling, `h_pre`,
+        /// `h_post`, the Helmert-chart residual mix `h_res`, and the
+        /// aggregated branch input rounded once to the stream dtype. Same ops
+        /// in the same order as the eager `models::raon_mhc` path, so the
+        /// outputs are bit-identical. Fixed-shape compile: call it for
+        /// single-position steps only.
+        /// Used by: Raon1Mini (`RaonMhc::enter`)
+        #[allow(clippy::too_many_arguments)]
+        fn raon_mhc_route_aggregate(
+            streams: &MlxArray,
+            proj: &MlxArray,
+            alpha: &MlxArray,
+            bias: &MlxArray,
+            eps: &MlxArray,
+            post_factor: &MlxArray,
+            basis: &MlxArray,
+            basis_t: &MlxArray,
+            chart0: &MlxArray,
+            identity: &MlxArray,
+            gamma: &MlxArray,
+            x_out: &mut UniquePtr<MlxArray>,
+            h_post_out: &mut UniquePtr<MlxArray>,
+            h_res_out: &mut UniquePtr<MlxArray>,
+        );
+
+        /// The Raon_mHC write-back `h_res @ streams + h_post * branch` in
+        /// float32, rounded once to the stream dtype, as one compiled graph
+        /// (issue #3458). Bit-identical to the eager `raon_mhc::mix`.
+        /// Used by: Raon1Mini (`RaonMhc::leave`)
+        fn raon_mhc_mix(
+            streams: &MlxArray,
+            branch: &MlxArray,
+            h_post: &MlxArray,
+            h_res: &MlxArray,
+        ) -> UniquePtr<MlxArray>;
+
         /// Explicit float32 RMS normalization and scale, rounded once to the input dtype.
         /// Matches Qwen4-Exp's compiled zero-centered normalization graph.
         fn compiled_scaled_rms_norm(
@@ -1872,6 +1909,19 @@ mod ffi {
         /// [`paged_attention_kernels_available`].
         fn paged_attention_decode_available() -> bool;
 
+        fn turbo_packed_attention_available() -> bool;
+        fn turbo_packed_attention(
+            q: &MlxArray,
+            k: &MlxArray,
+            kn: &MlxArray,
+            vp: &MlxArray,
+            vr: &MlxArray,
+            hot: &MlxArray,
+            cb: &MlxArray,
+            scale: f32,
+            packed_k: bool,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// True when the resolved GPU backend has ports of both v2 kernels,
         /// the partial kernel ([`paged_attention_decode_v2_partial`]) and the
         /// merge kernel, which the flat, cascade and sparse v2 launches use
@@ -1980,6 +2030,35 @@ mod ffi {
         /// `mlx::core::cu::LoadTransferStats`. Returns false, leaving `out`
         /// untouched, on a build without the CUDA backend.
         fn weight_load_transfer_stats(out: &mut [u64]) -> bool;
+
+        /// Fill `out` with the CUDA graphs this process has launched so far,
+        /// then the op budget and the byte budget (in MLX's unit, input
+        /// elements `>> 20`) that cut a graph on the default GPU device
+        /// (lablup/mlxcel#3387). Returns false, leaving `out` untouched, on a
+        /// build without the CUDA backend or with no CUDA device.
+        fn cuda_graph_commit_stats(out: &mut [u64]) -> bool;
+
+        /// What the CUDA encoder counts toward a graph's byte budget for an
+        /// input of `data_size` elements of which a kernel reads `rows_read`
+        /// of its `rows` leading rows (lablup/mlxcel#3387): the encoder's own
+        /// function, bridged so its boundaries can be tested without a GPU
+        /// launch. Returns `data_size` on a build without the CUDA backend.
+        fn cuda_graph_counted_input_elements(data_size: u64, rows_read: u64, rows: u64) -> u64;
+
+        /// Hand the CUDA overlay's PTX disk cache the gid whose write access
+        /// on a cache path component counts as the user's own, or a negative
+        /// value for none, which is also the state when this is never called
+        /// (#3503). Read when the cache directory is first resolved. A no-op
+        /// on a build without the CUDA backend and on Windows.
+        fn set_ptx_cache_trusted_group(gid: i64);
+
+        /// Hand the ROCm overlay's hsaco disk cache the gid whose write
+        /// access on a cache path component counts as the user's own, or a
+        /// negative value for none, which is also the state when this is
+        /// never called (#3527). Read when an architecture's cache directory
+        /// is first resolved. A no-op on a build without the ROCm backend and
+        /// on Windows.
+        fn set_hsaco_cache_trusted_group(gid: i64);
 
         /// `dst` with `rows` written at `start`, sharing `dst`'s buffer
         /// instead of copying it (#1959). Sound only when no reader of `dst`
@@ -4127,6 +4206,20 @@ pub fn ensure_persistent_ptx_cache() {
     if !cfg!(feature = "cuda") {
         return;
     }
+    // Rule 1 of #3503: tell the overlay which group's write access on a cache
+    // path component is the user's own. That is the effective gid, and only
+    // when private_group proves no other account is in it; otherwise nothing
+    // is handed over and the overlay refuses every group-writable component,
+    // as it does when this function is never called. Done before the
+    // MLX_PTX_CACHE_DIR check below so an explicit directory gets the rule too.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getegid has no preconditions and cannot fail.
+        let egid = unsafe { libc::getegid() };
+        let trusted =
+            ptx_cache_dirs::ptx_cache_trusted_gid(private_group::own_group_is_private(), egid);
+        ffi::set_ptx_cache_trusted_group(trusted.map_or(-1, i64::from));
+    }
     // An empty value counts as unset, as in the overlay (#2797).
     if std::env::var_os("MLX_PTX_CACHE_DIR").is_some_and(|value| !value.is_empty()) {
         return;
@@ -4146,11 +4239,23 @@ pub fn ensure_persistent_ptx_cache() {
     // releases is repaired: on the directories mlxcel manages, plus the root
     // when it is the default (an explicit MLXCEL_CACHE_DIR is left as the user
     // set it). On Windows the overlay checks ACLs and nothing is repaired.
+    //
+    // With MLXCEL_CACHE_TRUSTED_ROOT set (#3503) nothing is created or
+    // repaired here. The overlay then creates each missing directory below
+    // the trusted root itself, with mode 0700 and without following a
+    // symlink, and refuses rather than repairs one that is not private.
+    // Creating them here by path first would follow a symlink that someone
+    // who can write the root put at `cuda-ptx`.
+    let overlay_creates = cfg!(target_os = "linux")
+        && std::env::var_os("MLXCEL_CACHE_TRUSTED_ROOT").is_some_and(|value| !value.is_empty());
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    if builder.create(&dir).is_ok() {
+    if overlay_creates {
+        // SAFETY: as for the call below.
+        unsafe { native_env::set_native_var("MLX_PTX_CACHE_DIR", &dir) };
+    } else if builder.create(&dir).is_ok() {
         #[cfg(unix)]
         ptx_cache_dirs::tighten_persistent_ptx_dirs(
             &root,
@@ -4164,6 +4269,32 @@ pub fn ensure_persistent_ptx_cache() {
         // before the first CUDA NVRTC JIT compile, any model load, or any worker
         // thread touches the environment, so no other thread is accessing it here.
         unsafe { native_env::set_native_var("MLX_PTX_CACHE_DIR", &dir) };
+    }
+}
+
+/// Hand the ROCm overlay's hsaco kernel disk cache the group whose write
+/// access on a cache path component counts as the user's own (Rule 1 of
+/// #3527, the rule [`ensure_persistent_ptx_cache`] applies for CUDA): the
+/// effective gid, and only when `private_group` proves no other account is in
+/// it; otherwise nothing is handed over and the overlay refuses every
+/// group-writable component. The overlay resolves the cache directory itself,
+/// so this is all mlxcel's binaries do for it; `MLXCEL_CACHE_TRUSTED_ROOT` is
+/// read by the overlay. No-op on non-ROCm builds and off Linux. Call once at
+/// startup before the first kernel is compiled or loaded.
+pub fn ensure_hsaco_cache_trust() {
+    // The feature check sits inside the Linux block: off Linux a lone
+    // `if ... { return; }` would be the whole body, which clippy's
+    // needless_return rejects under `-D warnings`.
+    #[cfg(target_os = "linux")]
+    {
+        if !cfg!(feature = "rocm") {
+            return;
+        }
+        // SAFETY: getegid has no preconditions and cannot fail.
+        let egid = unsafe { libc::getegid() };
+        let trusted =
+            ptx_cache_dirs::ptx_cache_trusted_gid(private_group::own_group_is_private(), egid);
+        ffi::set_hsaco_cache_trusted_group(trusted.map_or(-1, i64::from));
     }
 }
 
@@ -4305,7 +4436,8 @@ pub fn fast_rope_batched(
 ///
 /// Used by: Llama3 batched decode with a `rope_scaling` table (#1355), and
 /// through it Qwen2 / Qwen2.5 and every VLM whose text backbone is the shared
-/// Llama decoder; Ministral3 batched decode with YaRN frequencies.
+/// Llama decoder; Ministral3 batched decode with YaRN frequencies; Qwen 3.5
+/// batched decode with a YaRN `rope_parameters` table (#3215).
 pub fn fast_rope_batched_with_freqs(
     x: &MlxArray,
     dims: i32,
@@ -4720,9 +4852,17 @@ pub mod weight_wiring;
 // Currently: proportional RoPE used by Gemma 4 full-attention layers.
 pub mod rope_proportional;
 
+// YaRN attention-factor scaling of the rotated lanes only, shared by the
+// Qwen 3.5 target attention and its MTP drafter layer (#3479).
+pub mod rope_lanes;
+
 // transformers 5 `rope_parameters` lift shared by every config struct that
 // reads the flat `rope_theta` / `rope_scaling` keys (#2443).
 pub mod rope_parameters;
+
+// Gemma 4 `per_layer_config` (transformers 5.15+), resolved once for the
+// target config in the model crate and the MTP drafter config here (#3215).
+pub mod gemma4_per_layer;
 
 // How many positions the sequence currently being prefilled will span, so a
 // model whose RoPE table is chosen from the whole prompt length can still make
@@ -4835,6 +4975,13 @@ mod conv_no_plan_tests;
 #[path = "reduce_output_dtype_tests.rs"]
 mod reduce_output_dtype_tests;
 
+// `fast_rope` over broadcast and strided inputs returns what a dense buffer of
+// the same values rotates to (the CUDA RoPE kernel gave every index along a
+// broadcast axis one shared output element). Runs on every backend.
+#[cfg(test)]
+#[path = "rope_input_layout_tests.rs"]
+mod rope_input_layout_tests;
+
 // CPU quantized matmul accumulates in f32 for bf16 and f16 activations (issue
 // #2248): affine transposed and plain, 3/4/6/8-bit, and MXFP4, each against a
 // host f64 reference on the CPU stream. Runs on every backend.
@@ -4913,6 +5060,15 @@ mod fused_moe_parity_tests;
 #[path = "fused_moe_relu2_parity_tests.rs"]
 mod fused_moe_relu2_parity_tests;
 
+// Which fused decode-MoE launches cut the CUDA graph they are encoded into
+// (issue #3387): the byte-budget charge for a partly read input at its
+// boundaries, and the encoder's graph count around launches over the budget.
+// CUDA-only: the counter lives in the CUDA `device.cpp` overlay. The launch
+// tests skip on a device whose byte budget the test stacks do not exceed.
+#[cfg(all(test, feature = "cuda"))]
+#[path = "cuda_graph_commit_tests.rs"]
+mod cuda_graph_commit_tests;
+
 // Statistical-correctness, determinism, and routing tests for the Gumbel-max
 // sampling kernel (#900). The kernel replaces `random::categorical` with a
 // distributionally equivalent draw, so correctness is a goodness-of-fit
@@ -4977,6 +5133,10 @@ pub mod cuda_oxide_abi;
 pub mod cuda_oxide_artifact;
 #[cfg(mlxcel_cuda_oxide_fused_norm)]
 pub mod cuda_oxide_fused_norm;
+
+// Route marker of the fused residual-add RMSNorm kernel that any build can
+// read (#2834): `None` without the adapter above, its counters with it.
+pub mod fused_norm_route;
 
 // Manifest, schema and digest validation of the cuda-oxide artifact. No GPU.
 #[cfg(all(test, mlxcel_cuda_oxide_fused_norm))]

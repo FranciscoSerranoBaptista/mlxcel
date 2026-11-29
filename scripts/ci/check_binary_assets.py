@@ -60,8 +60,9 @@ BINARY_SNIFF_BYTES = 8000
 # Retain the original allowance plus exact DINOv2, Sapiens2, SAM 3, Video
 # Depth Anything, SAM 3.1, Objects, PP-DocLayoutV3, SAM 3D Body,
 # RF-DETR, FLUX.2, Z-Image, Bonsai, ERNIE-Image, Mage-Flow, Qwen-Image,
-# and Ideogram 4 fixture bytes.
-TOTAL_BUDGET_BYTES = 42_749_699
+# and Ideogram 4 fixture bytes, and the 31,464 bytes the cuda-oxide fused
+# RMSNorm cubin grew by in #3518 (92,000 to 123,464).
+TOTAL_BUDGET_BYTES = 42_781_163
 
 
 @dataclasses.dataclass(frozen=True)
@@ -505,7 +506,7 @@ DECLARED = (
     ),
     Rule(
         pattern="spike/cuda-oxide-fused-norm/artifacts/fused_add_rms_norm.sm_121.cubin",
-        max_bytes=80 * 1024,
+        max_bytes=128 * 1024,
         why=(
             "Committed consumer artifact for the cuda-oxide fused residual-add + "
             "RMSNorm kernel (#2832): one module, five dtype entry points. The "
@@ -513,7 +514,11 @@ DECLARED = (
             "layout, and it was validated bit for bit against the existing "
             "fused CUDA kernel on GB10; reproducing it needs LLVM 21, CUDA 13.0 "
             "and the pinned cuda-oxide compiler, so the verified bytes ship "
-            "with the evidence."
+            "with the evidence. Regenerated for #3510 with MLX's rms_norm "
+            "sweep (8-wide vectors in three entries), which took the cubin "
+            "from 77.5 KB to 89.8 KB, and for #3518 with word-wide loads and "
+            "stores beside the element-wise ones and two vectors kept in "
+            "registers, which took it to 120.6 KB."
         ),
     ),
 )

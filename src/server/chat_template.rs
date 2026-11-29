@@ -28,8 +28,8 @@
 //! * `raise_exception(msg)`: the template refusing a caller-supplied value.
 //!   Errors it raises carry a [`TemplateRejection`] source so the caller can tell
 //!   them apart from an engine-side render failure.
-//! * `strftime_now(format)`: the current date, for templates that stamp one into
-//!   a system prompt.
+//! * `strftime_now(format)`: the current time in the host zone, formatted with
+//!   `format`, for templates that stamp a date into a system prompt.
 //! * `tojson(value, ensure_ascii=..., indent=..., separators=..., sort_keys=...)`: an
 //!   mlxcel-owned filter that shadows minijinja's builtin and reproduces CPython
 //!   `json.dumps` byte for byte, defaulting to `ensure_ascii=False` the way
@@ -136,7 +136,7 @@ impl TemplateRejection {
     /// instead of being rejected.
     const MAX_MESSAGE_CHARS: usize = 512;
 
-    fn new(message: &str) -> Self {
+    pub(super) fn new(message: &str) -> Self {
         Self {
             message: truncate_chars(message, Self::MAX_MESSAGE_CHARS),
         }
@@ -256,6 +256,18 @@ pub struct ChatTemplateProcessor {
     /// boundary snapshot) and a template that already emitted the channel are
     /// both left alone.
     generation_prompt_suffix: Option<GenerationPromptSuffix>,
+    /// How the server numbers image tags in each message for a family whose
+    /// template renders `content` as a string (#3265).
+    ///
+    /// Phi-3V and Phi-4MM templates drop image parts, so the server writes each
+    /// image's `<|image_N|>` tag into the message the image came from, numbered
+    /// across the whole conversation. Without this the runtime inserts every
+    /// tag at the first user turn. Keyed on the model family, like
+    /// [`Self::generation_prompt_suffix`], and set only when the template does
+    /// not render image parts itself.
+    numbered_image_tags: Option<NumberedImageTags>,
+    /// DeepSeek-VL2 formats each message with its checkpoint processor.
+    pub(crate) deepseek_vl2: Option<super::deepseek_vl2_chat::Renderer>,
     /// A native, code-rendered chat format that replaces the Jinja template
     /// entirely (#1338).
     ///
@@ -326,6 +338,43 @@ fn generation_prompt_suffix_for(model_path: &Path) -> Option<GenerationPromptSuf
     }
 }
 
+/// The image tag a family's runtime turns into an image slot, written by the
+/// server into each message for templates that render `content` as a string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumberedImageTags {
+    /// Phi-3V: `<|image_N|>` followed by a newline, the spelling
+    /// `phi3v_prompt::ensure_phi3v_image_tags` inserts.
+    Phi3V,
+    /// Phi-4MM: `<|image_N|>` with no separator, the spelling
+    /// `phi4mm_prompt::prepare_phi4mm_prompt_tokens` normalizes.
+    Phi4MM,
+}
+
+impl NumberedImageTags {
+    /// The tag for the conversation's `ordinal`-th image (1-based).
+    pub fn tag(self, ordinal: usize) -> String {
+        format!("<|image_{ordinal}|>")
+    }
+
+    /// What follows a tag the server inserts.
+    pub fn separator(self) -> &'static str {
+        match self {
+            Self::Phi3V => "\n",
+            Self::Phi4MM => "",
+        }
+    }
+}
+
+/// The per-message image tag numbering a model family needs, or `None` for
+/// every family whose runtime places image tokens some other way.
+fn numbered_image_tags_for(model_path: &Path) -> Option<NumberedImageTags> {
+    match crate::models::get_model_type(model_path).ok()? {
+        crate::models::ModelType::Phi3VLM => Some(NumberedImageTags::Phi3V),
+        crate::models::ModelType::Phi4MMVLM => Some(NumberedImageTags::Phi4MM),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ChatTemplateCompileError {
     kind: ErrorKind,
@@ -364,6 +413,13 @@ impl std::error::Error for ChatTemplateCompileError {}
 impl ChatTemplateProcessor {
     /// Create a new processor by loading template from tokenizer_config.json or chat_template.jinja
     pub fn from_model_path(model_path: &Path) -> Result<Option<Self>> {
+        let family = crate::models::get_model_type(model_path).ok();
+        if family == Some(crate::models::ModelType::DeepSeekVL2) {
+            let renderer = super::deepseek_vl2_chat::Renderer::from_dir(model_path)?;
+            let mut processor = Self::with_template(renderer.name().to_owned());
+            processor.deepseek_vl2 = Some(renderer);
+            return Ok(Some(processor));
+        }
         let config_path = model_path.join("tokenizer_config.json");
         let config: Option<serde_json::Value> = if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)
@@ -421,7 +477,16 @@ impl ChatTemplateProcessor {
         // included) as the decoder seed. The built-in template renders the
         // text parts only, which is what the shipped one does for a plain
         // string, so it replaces the checkpoint's for this family.
-        let template = if builtin_template_overrides_checkpoint(model_path) {
+        // Unlimited-OCR is overridden too: its MLX conversion ships
+        // DeepSeek-OCR's template, whose trailing space the reference never
+        // renders (see `UNLIMITED_OCR_CHAT_TEMPLATE`).
+        let template = if matches!(
+            family,
+            Some(
+                crate::models::ModelType::NemotronParseVLM
+                    | crate::models::ModelType::UnlimitedOcrVLM
+            )
+        ) {
             None
         } else {
             template
@@ -432,7 +497,7 @@ impl ChatTemplateProcessor {
         // can never shadow what a checkpoint actually ships.
         let template = match template {
             Some(template) => template,
-            None => match builtin_chat_template(model_path) {
+            None => match builtin_chat_template(family) {
                 Some(builtin) => builtin.to_string(),
                 None => return Ok(None),
             },
@@ -461,6 +526,8 @@ impl ChatTemplateProcessor {
             forced_tool_call_format,
             default_enable_thinking: false,
             generation_prompt_suffix: generation_prompt_suffix_for(model_path),
+            numbered_image_tags: None,
+            deepseek_vl2: None,
             kimi_k3: None,
             kimi_k3_family_unrenderable: false,
             reasoning_effort_steering: None,
@@ -469,6 +536,8 @@ impl ChatTemplateProcessor {
         };
         processor.wrap_string_content = template_requires_typed_text_content(&processor);
         processor.attach_reasoning_effort_steering_from(model_path);
+        processor.numbered_image_tags =
+            numbered_image_tags_for(model_path).filter(|_| !processor.supports_image_content());
         Ok(Some(processor))
     }
 
@@ -487,6 +556,8 @@ impl ChatTemplateProcessor {
             forced_tool_call_format,
             default_enable_thinking: false,
             generation_prompt_suffix: None,
+            numbered_image_tags: None,
+            deepseek_vl2: None,
             kimi_k3: None,
             kimi_k3_family_unrenderable: false,
             reasoning_effort_steering: None,
@@ -519,6 +590,11 @@ impl ChatTemplateProcessor {
     /// The generation-prompt completion rule in force, if any.
     pub fn generation_prompt_suffix(&self) -> Option<GenerationPromptSuffix> {
         self.generation_prompt_suffix
+    }
+
+    /// The per-message image tag numbering in force, if any.
+    pub fn numbered_image_tags(&self) -> Option<NumberedImageTags> {
+        self.numbered_image_tags
     }
 
     /// Complete a render that stopped at a bare role opener.
@@ -799,12 +875,18 @@ impl ChatTemplateProcessor {
     /// architecture name — any future template that adopts the same idiom is
     /// covered automatically.
     ///
-    /// The check requires the literal `not thinking is defined` substring, so
-    /// templates that instead declare `enable_thinking is not defined` (e.g.
-    /// GLM-5.2's `glm_moe_dsa` template) do not match: `"is not defined"` is
-    /// not the same substring as `"is defined"` preceded by `not `.
+    /// The check matches the literal `not thinking is defined` substring, or,
+    /// as mlx-lm's `_infer_thinking_kwarg` does since mlx-lm#1974, a
+    /// ` thinking is defined` test in a template that never mentions
+    /// `enable_thinking` (`{% if thinking is defined and thinking %}`). A
+    /// template that reads `enable_thinking` keeps getting that kwarg alone:
+    /// GLM-5.2's `glm_moe_dsa` template declares `enable_thinking is not
+    /// defined`, and `"is not defined"` is not `"is defined"` preceded by
+    /// `not `, so it matches neither form.
     fn wants_bare_thinking_alias(&self) -> bool {
         self.template.contains("not thinking is defined")
+            || (self.template.contains(" thinking is defined")
+                && !self.template.contains("enable_thinking"))
     }
 
     /// Detect a chat template that gates reasoning on a `thinking_mode`
@@ -934,7 +1016,9 @@ impl ChatTemplateProcessor {
     /// checks for `type == 'image'`, as Gemma3 VLM templates do.  Templates
     /// without this pattern expect `content` to be a plain string.
     pub fn supports_image_content(&self) -> bool {
-        self.template.contains("'image'") || self.template.contains("\"image\"")
+        self.deepseek_vl2.is_some()
+            || self.template.contains("'image'")
+            || self.template.contains("\"image\"")
     }
 
     /// Check if the template handles multimodal content with video items.
@@ -1059,6 +1143,9 @@ impl ChatTemplateProcessor {
         kwargs: &ChatTemplateKwargs,
         add_generation_prompt: bool,
     ) -> Result<String> {
+        if let Some(renderer) = &self.deepseek_vl2 {
+            return Ok(renderer.turns(messages, add_generation_prompt)?.concat());
+        }
         // Convert serde_json::Value to minijinja::Value
         let messages_val = minijinja::Value::from(minijinja::value::Serde(messages));
 
@@ -1160,6 +1247,11 @@ impl ChatTemplateProcessor {
         kwargs: &ChatTemplateKwargs,
         add_generation_prompt: bool,
     ) -> Result<String> {
+        if let Some(renderer) = &self.deepseek_vl2 {
+            return Ok(renderer
+                .turns(&serde_json::to_value(messages)?, add_generation_prompt)?
+                .concat());
+        }
         // Same `tools` rule as `apply_raw_inner`: the key is absent when the
         // request carries no tools, and an explicit empty list counts as no
         // tools (issue #1597). See that function for why undefined rather than
@@ -1733,8 +1825,8 @@ fn configure_environment(env: &mut Environment<'_>) -> std::result::Result<(), m
         },
     );
 
-    env.add_function("strftime_now", |_format: String| -> String {
-        chrono::Utc::now().format("%d %b %Y").to_string()
+    env.add_function("strftime_now", |format: String| -> String {
+        crate::server::clock::strftime_now(&format)
     });
 
     // Shadow minijinja's builtin `tojson` with a CPython `json.dumps` compatible
@@ -2147,6 +2239,33 @@ const GOT_OCR_CHAT_TEMPLATE: &str = concat!(
     "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- endif %}"
 );
 
+/// Unlimited-OCR's serving template: the messages' text, joined by one space,
+/// with nothing after the last message.
+///
+/// This is mlx-vlm's `UnlimitedOCRProcessor.default_chat_template`, which is
+/// what mlx-vlm renders whatever the checkpoint ships, and it matches
+/// `baidu/Unlimited-OCR`'s own prompts (`<image>document parsing.`) and its
+/// `format_messages`, which strips the rendered prompt. The
+/// `mlx-community/Unlimited-OCR-4bit` conversion instead ships DeepSeek-OCR's
+/// template, `{{message['content']}} ` with a space after every message, so
+/// the prompt ended in a space token (id 223) the reference never feeds: 898
+/// prompt tokens for mlx-vlm's 897 on a 1920x1280 page, and the model then
+/// opened its answer with an invented date line. Typed content renders its
+/// `text` parts; the page images reach the prompt as tokens after BOS, the
+/// position mlx-vlm's single `<image>` marker takes.
+const UNLIMITED_OCR_CHAT_TEMPLATE: &str = concat!(
+    "{%- for message in messages %}",
+    "{%- if message['content'] is string %}",
+    "{{- message['content'] }}",
+    "{%- else %}",
+    "{%- for part in message['content'] %}",
+    "{%- if part['type'] == 'text' %}{{- part['text'] }}{%- endif %}",
+    "{%- endfor %}",
+    "{%- endif %}",
+    "{%- if not loop.last %}{{- ' ' }}{%- endif %}",
+    "{%- endfor %}"
+);
+
 /// PLaMo 2.1 VL's serving template (issue #1380).
 ///
 /// `pfnet/plamo-2.1-2b-vl` ships no chat template: its processor joins the
@@ -2223,17 +2342,8 @@ const MINICPM_CHATML_TEMPLATE: &str = concat!(
 /// the normalized path (mixed casing, tolerated JSON) silently fall back to
 /// the generic `User:`/`Assistant:` template, which for Florence-2 rejects
 /// every request at the task-marker parse.
-/// Families whose built-in template replaces any template the checkpoint
-/// ships (see the Nemotron-Parse note in the loader above).
-fn builtin_template_overrides_checkpoint(model_path: &Path) -> bool {
-    matches!(
-        crate::models::get_model_type(model_path),
-        Ok(crate::models::ModelType::NemotronParseVLM)
-    )
-}
-
-fn builtin_chat_template(model_path: &Path) -> Option<&'static str> {
-    match crate::models::get_model_type(model_path).ok()? {
+fn builtin_chat_template(family: Option<crate::models::ModelType>) -> Option<&'static str> {
+    match family? {
         crate::models::ModelType::JinaVLM => Some(JINA_VLM_CHAT_TEMPLATE),
         crate::models::ModelType::Florence2VLM => Some(FLORENCE2_CHAT_TEMPLATE),
         // Same text-verbatim contract: the rendered text is the task prompt
@@ -2241,6 +2351,7 @@ fn builtin_chat_template(model_path: &Path) -> Option<&'static str> {
         crate::models::ModelType::NemotronParseVLM => Some(FLORENCE2_CHAT_TEMPLATE),
         crate::models::ModelType::GotOcrVLM => Some(GOT_OCR_CHAT_TEMPLATE),
         crate::models::ModelType::Plamo2VLM => Some(PLAMO2_VL_CHAT_TEMPLATE),
+        crate::models::ModelType::UnlimitedOcrVLM => Some(UNLIMITED_OCR_CHAT_TEMPLATE),
         crate::models::ModelType::MiniCPMV46VLM | crate::models::ModelType::MiniCPMOVLM => {
             Some(MINICPM_CHATML_TEMPLATE)
         }
@@ -2314,6 +2425,10 @@ impl std::fmt::Debug for ChatTemplateProcessor {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+#[path = "deepseek_vl2_chat_tests.rs"]
+mod deepseek_vl2_chat_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5270,8 +5385,41 @@ TOOL
             .unwrap();
         assert!(out.starts_with("<think>"));
     }
+
+    /// `strftime_now` honours its format argument on the real render path
+    /// (it used to return `%d %b %Y` whatever the template asked for).
+    #[test]
+    fn strftime_now_renders_the_requested_format() {
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }];
+        let render = |template: &str| {
+            ChatTemplateProcessor::with_template(template.to_string())
+                .apply(&messages, None)
+                .unwrap()
+        };
+
+        let iso = render(r#"{{ strftime_now("%Y-%m-%d") }}"#);
+        let b = iso.as_bytes();
+        assert!(
+            iso.len() == 10
+                && b[4] == b'-'
+                && b[7] == b'-'
+                && b.iter()
+                    .enumerate()
+                    .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()),
+            "expected YYYY-MM-DD, got {iso:?}"
+        );
+        // A malformed directive renders instead of failing the request.
+        assert_eq!(render(r#"{{ strftime_now("%J") }}"#), "%J");
+    }
 }
 
 #[cfg(test)]
 #[path = "chat_template_text_wrap_tests.rs"]
 mod text_wrap_tests;
+
+#[cfg(test)]
+#[path = "chat_template_thinking_alias_tests.rs"]
+mod thinking_alias_tests;

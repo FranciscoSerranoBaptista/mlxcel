@@ -1,5 +1,5 @@
 // Copyright © 2025 Apple Inc.
-// Modified from upstream MLX 7ca40033132dae444d45f7fc3daae57e24c13f6c mlx/backend/cuda/compiled.cpp
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/compiled.cpp
 // Modified by mlxcel: fused AsType emits cast_to<T>() (device/cast_op.cuh),
 // the cast eager AsType uses, instead of static_cast<T>(). complex64_t has no
 // conversion to real types, so a compiled graph that casts complex64 to a
@@ -7,6 +7,10 @@
 // with "no suitable conversion function from complex64_t to float" (issue
 // #2739, the CUDA analog of the ROCm fix in #2613). CastOp keeps the real
 // part, and tests both parts for bool, as MLX does on every backend.
+// Modified by mlxcel: the generated kernels take their index from
+// grid_thread_rank() (device/mlxcel_grid.cuh) and no longer include
+// cooperative_groups.h, a CUDA toolkit header that is not on the CUDA EULA's
+// redistributable list (lablup/mlxcel#3538).
 
 #include "mlx/backend/common/compiled.h"
 #include "mlx/backend/cuda/device.h"
@@ -81,7 +85,7 @@ struct FusedKernelBuilder {
     // Index. For non contiguous kernels we create a separate index
     // variable per variable otherwise everyone uses `index`.
     os +=
-        "  IdxT index = cg::this_grid().thread_rank() * work_per_thread;\n"
+        "  IdxT index = grid_thread_rank() * work_per_thread;\n"
         "  if (index >= size) {\n"
         "    return;\n"
         "  }\n";
@@ -224,11 +228,10 @@ struct FusedKernelBuilder {
 constexpr const char* g_jit_includes = R"(
 #include "mlx/backend/cuda/device/binary_ops.cuh"
 #include "mlx/backend/cuda/device/cast_op.cuh"
+#include "mlx/backend/cuda/device/mlxcel_grid.cuh"
 #include "mlx/backend/cuda/device/ternary_ops.cuh"
 #include "mlx/backend/cuda/device/unary_ops.cuh"
 #include "mlx/backend/cuda/device/utils.cuh"
-
-#include <cooperative_groups.h>
 )";
 
 void Compiled::eval_gpu(
@@ -236,6 +239,15 @@ void Compiled::eval_gpu(
     std::vector<array>& outputs) {
   nvtx3::scoped_range r("Compiled::eval_gpu");
   auto& s = stream();
+
+  // All outputs have the same shape
+  if (outputs[0].size() == 0) {
+    auto& encoder = cu::get_command_encoder(s);
+    for (auto& out : outputs) {
+      out.set_data(cu::malloc_async(0, encoder));
+    }
+    return;
+  }
 
   // Determine the work per thread for the vectorized reads/writes. We take it
   // as 16 over the max itemsize for the outputs. Another heuristic could be
@@ -252,9 +264,7 @@ void Compiled::eval_gpu(
     // Build source code.
     cu::FusedKernelBuilder builder{
         g_jit_includes, lib_name(), inputs_, outputs_, tape_, is_constant_};
-    builder.os +=
-        "namespace mlx::core::cu {\n\n"
-        "namespace cg = cooperative_groups;\n\n";
+    builder.os += "namespace mlx::core::cu {\n\n";
     builder.build("_contiguous", true);
     builder.os += "\n";
     builder.build("_strided", false);

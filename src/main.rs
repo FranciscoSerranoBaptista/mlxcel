@@ -2327,6 +2327,21 @@ pub(crate) struct ServeArgs {
     )]
     decode_timeout: u64,
 
+    /// Seconds live connections get to finish after SIGTERM or SIGINT (#3483)
+    ///
+    /// On the first signal the server stops accepting, lets in-flight
+    /// responses (streams included) complete, aborts what is still open at
+    /// this deadline, joins its model workers and exits 0. `0` aborts in-flight
+    /// connections at once. A second signal exits 1 without draining. Also
+    /// reads `MLXCEL_SHUTDOWN_TIMEOUT`.
+    #[arg(
+        long = "shutdown-timeout",
+        env = "MLXCEL_SHUTDOWN_TIMEOUT",
+        default_value_t = mlxcel::server::transport::DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        value_name = "SECONDS"
+    )]
+    shutdown_timeout: u64,
+
     /// Prefix path the server serves from, without the trailing slash
     ///
     /// `--api-prefix /llama` moves every route under `/llama`, so
@@ -2373,7 +2388,7 @@ pub(crate) struct ServeArgs {
     /// Allow multiple sockets to bind to the same port (SO_REUSEPORT)
     ///
     /// Also reads `LLAMA_ARG_REUSE_PORT`.
-    #[arg(long = "reuse-port", env = "LLAMA_ARG_REUSE_PORT")]
+    #[arg(long = "reuse-port")]
     reuse_port: bool,
 
     /// Path to a file with a PEM-encoded SSL certificate
@@ -2488,11 +2503,15 @@ pub(crate) struct ServeArgs {
     _no_slots: bool,
 
     /// Enable /props endpoint
-    #[arg(long, env = "LLAMA_ARG_ENDPOINT_PROPS")]
+    ///
+    /// Also reads `LLAMA_ARG_ENDPOINT_PROPS`.
+    #[arg(long)]
     props: bool,
 
     /// Enable /metrics endpoint
-    #[arg(long, env = "LLAMA_ARG_ENDPOINT_METRICS")]
+    ///
+    /// Also reads `LLAMA_ARG_ENDPOINT_METRICS`.
+    #[arg(long)]
     metrics: bool,
 
     /// Enable authenticated GET/PATCH /v1/settings endpoints
@@ -3676,6 +3695,9 @@ fn main() -> anyhow::Result<()> {
     // Default the CUDA kernel JIT cache to a persistent, MLX-pin-scoped dir so
     // the first-run kernel compilation is paid once per machine, not every boot.
     mlxcel_core::ensure_persistent_ptx_cache();
+    // Rule 1 of the ROCm kernel disk cache's trust check (#3527): its own
+    // group, when provably private, counts as the user's on a cache path.
+    mlxcel_core::ensure_hsaco_cache_trust();
 
     // Raise MLX_MAX_OPS_PER_BUFFER on pre-M5 Apple Silicon to close decode
     // command-buffer dispatch-gap idle (#353). Hardware-gated, a no-op when the
@@ -3795,6 +3817,7 @@ const FAMILY_ORDER: &[&str] = &[
     "LFM2",
     "Inkling",
     "PLaMo",
+    "Spark",
     "Aleph Alpha",
     "RWKV",
     "Z1T",

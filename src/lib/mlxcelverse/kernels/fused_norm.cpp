@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "fused_norm.h"
+#include "fused_norm_cuda.h"
 #include "fused_norm_hip.h"
 #include "gpu_backend.h"
 #include "kernel_port.h"
@@ -30,6 +31,8 @@
 #include <mlx/backend/cuda/cuda.h>
 #include <mlx/backend/metal/metal.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -154,99 +157,12 @@ constexpr const char* FUSED_ADD_RMS_NORM_SOURCE = R"(
     }
 )";
 
-// CUDA port of the fused residual-add + RMSNorm kernel.
-//
-// UNVALIDATED. This host has no CUDA device and no `nvcc`, so this string has
-// never been compiled or executed; it is a structural transliteration of the
-// Metal body above, kept deliberately line-for-line parallel so a reviewer with
-// a CUDA box can diff the two rather than re-derive the algorithm. The first
-// CUDA run should be checked against `fused_add_rms_norm_matches_graph_*` in
-// `src/lib/mlxcel-core/src/fused_norm_parity_tests.rs` before the kill switch
-// is left on by default there.
-//
-// Same one-block-per-row mapping, same `N_READS = 4` sweep, same two-stage
-// reduction with `__shfl_xor_sync` standing in for `simd_sum` (a butterfly
-// all-reduce, so every lane sees the total, matching Metal's semantics) and
-// `__syncthreads()` for the threadgroup barrier.
-//
-// Grid mapping: MLX passes Metal-style total threads and ceil-divides by the
-// threadgroup tuple (cf. `backend/cuda/custom_kernel.cpp`), so grid
-// `(Threads, 1, rows)` over threadgroup `(Threads, 1, 1)` yields blocks
-// `(1, 1, rows)` with `blockDim = (Threads, 1, 1)`. Every field divides exactly,
-// so no padded threads are launched and the `__syncthreads()` calls are always
-// reached by the whole block.
-constexpr const char* FUSED_ADD_RMS_NORM_CUDA_SOURCE = R"(
-    uint32_t row = blockIdx.z;
-    uint32_t lid = threadIdx.x;
-    uint32_t lane = threadIdx.x % 32u;
-    uint32_t sg = threadIdx.x / 32u;
+// The CUDA body, `FUSED_ADD_RMS_NORM_CUDA_SOURCE`, and its launch geometry,
+// `fused_norm_cuda_block`, live in `fused_norm_cuda.h`. Unlike the Metal body
+// above, that port follows MLX's CUDA `rms_norm` geometry and is
+// byte-identical to the graph (#3510).
 
-    const uint32_t dim = (uint32_t)Dim;
-    const uint32_t tg = (uint32_t)Threads;
-    const uint64_t base = (uint64_t)row * (uint64_t)dim;
-
-    __shared__ float local_sums[32];
-    __shared__ float local_inv_mean[1];
-
-    // Stage 1: residual sum, store, sum of squares.
-    float acc = 0.0f;
-    for (uint32_t r = 0; r < dim; r += tg * 4) {
-        uint32_t d0 = r + lid * 4;
-        for (uint32_t j = 0; j < 4; j++) {
-            uint32_t d = d0 + j;
-            if (d < dim) {
-                float s = (float)x[base + d] + (float)residual[base + d];
-                T st = (T)s;
-                new_residual[base + d] = st;
-                float sr = (float)st;
-                acc += sr * sr;
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        acc += __shfl_xor_sync(0xffffffffu, acc, o);
-    }
-    if (sg == 0u) {
-        local_sums[lane] = 0.0f;
-    }
-    __syncthreads();
-    if (lane == 0u) {
-        local_sums[sg] = acc;
-    }
-    __syncthreads();
-    if (sg == 0u) {
-        float total = local_sums[lane];
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            total += __shfl_xor_sync(0xffffffffu, total, o);
-        }
-        if (lane == 0u) {
-            local_inv_mean[0] = rsqrtf(total / dim + eps[0]);
-        }
-    }
-    __syncthreads();
-
-    // Stage 2: scale and apply the (weight_bias + weight) gain.
-    float inv_mean = local_inv_mean[0];
-    float wbias = weight_bias[0];
-    for (uint32_t r = 0; r < dim; r += tg * 4) {
-        uint32_t d0 = r + lid * 4;
-        for (uint32_t j = 0; j < 4; j++) {
-            uint32_t d = d0 + j;
-            if (d < dim) {
-                float sr = (float)new_residual[base + d];
-                float wv = (float)weight[d];
-                float gain = (wbias == 0.0f) ? wv : (float)(TW)(wbias + wv);
-                float scaled = (float)(T)(sr * inv_mean);
-                normed[base + d] = (T)(gain * scaled);
-            }
-        }
-    }
-)";
-
-// Elements each lane reads per sweep step. Matches MLX's `RMS_N_READS`.
+// Elements each Metal lane reads per sweep step. Matches MLX's `RMS_N_READS`.
 constexpr int FUSED_NORM_N_READS = 4;
 constexpr int FUSED_NORM_SIMD_WIDTH = 32;
 constexpr int FUSED_NORM_MAX_THREADS = 1024;
@@ -255,10 +171,11 @@ constexpr int FUSED_NORM_MAX_THREADS = 1024;
 constexpr int FUSED_NORM_ROCM_THREADS = 256;
 #endif
 
-// Threadgroup width for a row of `dim` elements: enough lanes to cover the row
-// at `FUSED_NORM_N_READS` elements each, rounded up to a whole SIMD group and
-// clamped to the hardware threadgroup limit. Rows longer than
-// `FUSED_NORM_MAX_THREADS * FUSED_NORM_N_READS` loop.
+// Metal threadgroup width for a row of `dim` elements: enough lanes to cover
+// the row at `FUSED_NORM_N_READS` elements each, rounded up to a whole SIMD
+// group and clamped to the hardware threadgroup limit. Rows longer than
+// `FUSED_NORM_MAX_THREADS * FUSED_NORM_N_READS` loop. CUDA does not use this:
+// see `fused_norm_cuda_block`.
 [[maybe_unused]] int fused_norm_threads(int dim) {
     if (dim <= 0) {
         return FUSED_NORM_SIMD_WIDTH;
@@ -278,6 +195,15 @@ constexpr int FUSED_NORM_ROCM_THREADS = 256;
 const std::vector<std::string>& fused_norm_input_names() {
     static const std::vector<std::string> names = {
         "x", "residual", "weight", "eps", "weight_bias"};
+    return names;
+}
+
+// The CUDA body also takes the row count, which it walks grid-stride
+// (`fused_norm_cuda.h`, #3518). Its own list, so the Metal and ROCm kernels
+// keep their five inputs, their signatures and their cache keys.
+const std::vector<std::string>& fused_norm_cuda_input_names() {
+    static const std::vector<std::string> names = {
+        "x", "residual", "weight", "eps", "weight_bias", "n_rows"};
     return names;
 }
 
@@ -319,7 +245,7 @@ struct FusedNormKernelHolderCuda {
         std::call_once(init_flag, [this] {
             kernel = mlx::core::fast::cuda_kernel(
                 "mlxcel_fused_add_rms_norm",
-                fused_norm_input_names(),
+                fused_norm_cuda_input_names(),
                 fused_norm_output_names(),
                 std::string(FUSED_ADD_RMS_NORM_CUDA_SOURCE));
         });
@@ -430,17 +356,41 @@ std::vector<mlx::core::array> fused_add_rms_norm(
         throw std::invalid_argument(
             "[fused_add_rms_norm] x size is not a multiple of its last dim.");
     }
+    // Every backend's body is written for these three dtypes, and on CUDA the
+    // vector width comes from the promoted dtype's size, so anything else is
+    // refused here, before the promotion and the cuda-oxide route (#3518).
+    // `fast::rms_norm` refuses a non-floating input too, so the graph path
+    // does not serve an integer either.
+    const auto fused_dtype = [](Dtype dtype) {
+        return dtype == mlx::core::float32 || dtype == mlx::core::float16 ||
+            dtype == mlx::core::bfloat16;
+    };
+    if (!fused_dtype(x.dtype()) || !fused_dtype(weight.dtype())) {
+        throw std::invalid_argument(
+            "[fused_add_rms_norm] x and weight must be float32, float16 or bfloat16.");
+    }
 
-    const int rows = static_cast<int>(x.size() / dim);
-    // Threads per row. Metal and CUDA: enough lanes to cover the row at
-    // `N_READS` each. ROCm: the overlay's `rms_norm_kernel` block of 256
-    // (`rms_norm.hip`), whose per-thread strided sums and 32-wide folds the HIP
-    // body then reproduces term for term, so the fused sum of squares is the
-    // graph's bit for bit (#2063). A ROCm build has no Metal or CUDA backend,
-    // so the build flag is the backend here, as in `fused_add3_layer_norm`.
-    // `Threads` is a template arg, so each width compiles and caches apart.
-#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    const auto rows = static_cast<std::int64_t>(x.size() / dim);
+    // Threads per row. Metal: enough lanes to cover the row at `N_READS` each.
+    // ROCm: the overlay's `rms_norm_kernel` block of 256 (`rms_norm.hip`),
+    // whose per-thread strided sums and 32-wide folds the HIP body then
+    // reproduces term for term, so the fused sum of squares is the graph's bit
+    // for bit (#2063). CUDA: the block MLX's `rms_norm` launches for this
+    // width in the compute dtype, the promotion `fast::rms_norm` applies to
+    // its inputs, which the CUDA body sweeps in MLX's order, so it is the
+    // graph's bit for bit too (#3510). A ROCm or CUDA build has no other GPU
+    // backend, so the build flag is the backend here, as in
+    // `fused_add3_layer_norm`. `Threads` is a template arg, so each width
+    // compiles and caches apart. So is CUDA's `Chunks`, the vectors a thread
+    // keeps in registers on the small path (#3518); it is a function of `Dim`
+    // and `Threads`, so it adds no kernel of its own.
+#if defined(MLXCEL_BRIDGE_ROCM_BACKEND)
     const int threads = FUSED_NORM_ROCM_THREADS;
+#elif defined(MLXCEL_BRIDGE_CUDA_BACKEND)
+    const Dtype compute = mlx::core::promote_types(x.dtype(), weight.dtype());
+    const int n_reads = fused_norm_cuda_n_reads(mlx::core::size_of(compute));
+    const int threads = fused_norm_cuda_block(dim, n_reads);
+    const int chunks = fused_norm_cuda_chunks(dim, n_reads, threads);
 #else
     const int threads = fused_norm_threads(dim);
 #endif
@@ -469,6 +419,15 @@ std::vector<mlx::core::array> fused_add_rms_norm(
         {"Dim", dim},
         {"Threads", threads},
     };
+#if defined(MLXCEL_BRIDGE_CUDA_BACKEND) && !defined(MLXCEL_BRIDGE_ROCM_BACKEND)
+    // CUDA only: the compute dtype, and which of the two inputs is cast to it
+    // (see `fused_norm_cuda.h`). The Metal and ROCm bodies take none of
+    // these, so their template args and cache keys are unchanged.
+    template_args.emplace_back("TC", compute);
+    template_args.emplace_back("Chunks", chunks);
+    template_args.emplace_back("RoundX", compute != x.dtype() ? 1 : 0);
+    template_args.emplace_back("RoundW", compute != weight.dtype() ? 1 : 0);
+#endif
 
     // `eps` and `weight_bias` ride in as 1-element f32 arrays rather than 0-D
     // scalars: a 0-D input is declared `const constant float&` by the Metal
@@ -482,12 +441,26 @@ std::vector<mlx::core::array> fused_add_rms_norm(
     std::vector<Shape> output_shapes = {x.shape(), x.shape()};
     std::vector<Dtype> output_dtypes = {x.dtype(), x.dtype()};
 
+#if defined(MLXCEL_BRIDGE_CUDA_BACKEND) && !defined(MLXCEL_BRIDGE_ROCM_BACKEND)
+    // CUDA walks the rows grid-stride on x (#3518). A row per block on z, as
+    // Metal and ROCm launch below, stops at CUDA's 65535 blocks on that axis,
+    // and one block per row on x would overflow the `int` thread count this
+    // grid is given in. So at most `FUSED_NORM_CUDA_MAX_BLOCKS` blocks start
+    // and the body takes the row count from `n_rows`, a 1-element int64 input
+    // like `eps`, not a template arg, which would compile a kernel per count.
+    const std::int64_t blocks = std::min<std::int64_t>(rows, FUSED_NORM_CUDA_MAX_BLOCKS);
+    inputs.push_back(mlx::core::array({rows}));
+    const auto grid = std::make_tuple(threads * static_cast<int>(blocks), 1, 1);
+#else
+    const auto grid = std::make_tuple(threads, 1, static_cast<int>(rows));
+#endif
+
     return kernel(
         inputs,
         output_shapes,
         output_dtypes,
-        std::make_tuple(threads, 1, rows), // grid
-        std::make_tuple(threads, 1, 1),    // threadgroup
+        grid,
+        std::make_tuple(threads, 1, 1), // threadgroup
         template_args,
         std::nullopt,
         false,

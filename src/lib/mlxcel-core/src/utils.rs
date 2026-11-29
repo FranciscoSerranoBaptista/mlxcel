@@ -351,7 +351,8 @@ impl PrefillAttention {
 /// Ernie4.5MoeVL, and the global layers of Cohere2MoE, CohereCompass, Olmo3,
 /// Ministral3, Exaone4, ExaoneMoe, Mellum, Step3P5, AFMoE and Gemma3n
 /// (#3072); GptOss, FalconOcr and the sink full layers of MiMoV2 (#3098);
-/// the NoPE global layers of Limite (#2360).
+/// the NoPE global layers of Limite (#2360); the full layers of Plamo3 (#2374)
+/// and Spark-X2.5 (#2372).
 pub fn prefill_causal_mask(
     seq_len: i32,
     offset: i32,
@@ -433,7 +434,8 @@ pub enum SlidingPrefillKeys {
 /// Used by: Cohere2, Cohere2MoE, CohereCompass, Olmo3, Ministral3, Exaone4,
 /// ExaoneMoe, Mellum, Step3P5, AFMoE, Gemma3n; GptOss, MiMoV2 and an all-local
 /// DeepSeekV4 stack (#3098); Limite, whose window is `sliding_window + 1`
-/// (#2360).
+/// (#2360); Spark-X2.5, whose window is `sliding_window`
+/// (#2372).
 pub fn prefill_sliding_window_mask(
     seq_len: i32,
     prior: i32,
@@ -1214,12 +1216,14 @@ pub fn create_causal_mask_with_window(
 
 /// Create a sliding-window causal mask sized to the *full* key axis, without
 /// the `min(size + offset, window)` cap applied by [`create_causal_mask_with_window`].
-/// Used by: Laguna DFlash (`drafter/laguna_dflash/attention.rs`),
+/// Used by: Laguna DFlash (`drafter/laguna_dflash/attention.rs`), the causal
+/// layers of a DSpark drafter (`drafter/dflash/attention.rs`, issue #3261),
 /// `prefill_sdpa.rs`, `lib.rs`'s shared dispatch for a
 /// softcapped single-pass prefill longer than the sliding window (#413), and
 /// `window_sdpa::legacy_causal_window_mask`, the legacy arm of the native
 /// window route that the unsoftcapped over-window prefill takes (#2621; the
-/// native arm hands MLX the window instead of this mask). Every caller of
+/// native arm hands MLX the window instead of this mask), and Plamo3's sliding
+/// prefill mask (`window_size + 1` band over a `window_size` ring, #2374). Every caller of
 /// [`create_sliding_window_prefill_mask`] (GptOss, Mellum, Exaone4, ExaoneMoE,
 /// Ministral3, Step3P5, Gemma3, Gemma4, AFMoE, DeepSeekV4, the tensor-parallel
 /// Llama runtime) and of [`create_sliding_window_prefill_mask_dense`]
@@ -1646,9 +1650,10 @@ pub fn gelu_tanh_f32_fused_where_bit_exact(x: &MlxArray) -> UniquePtr<MlxArray> 
 /// Nemotron VoiceChat TTS backbone and codec, the Gemma3n dead `gelu_topk`
 /// branch, and the Phi-4 SigLIP, DeepSeek-VL2, Youtu-VL, Jina-VLM, LFM2-VL,
 /// Moondream, PaddleOCR-VL, Qwen2-VL and Molmo vision MLPs (#2548); the
-/// GPT-BigCode MLP and the shared vision `hidden_act` parser (#2794). Not used
-/// by the remaining `gelu_approx` call sites, which compute erf. Regenerate
-/// with `grep -rln 'GeluActivation' src --include='*.rs'`.
+/// GPT-BigCode MLP and the shared vision `hidden_act` parser (#2794); the
+/// DeepSeek-OCR / Unlimited-OCR CLIP MLP (`quick_gelu`, #3235). Not used by the
+/// remaining `gelu_approx` call sites, which compute erf. Regenerate with
+/// `grep -rln 'GeluActivation' src --include='*.rs'`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum GeluActivation {
@@ -2013,7 +2018,7 @@ fn get_pipeline_mode() -> PipelineMode {
 /// * `total_layers` - Total number of transformer layers in the model.
 ///
 /// Used by: Llama3, Qwen3, Gemma, Gemma2, Gemma3, Gemma4, Apertus, SeedOss,
-/// Arcee, Nanochat and the pipeline stage executor
+/// Arcee, Nanochat, Talkie, Lille130m and the pipeline stage executor
 /// (`distributed/pipeline/stage_executor/common.rs`).
 #[inline]
 pub fn pipeline_hint(hidden: &MlxArray, layer_idx: usize, total_layers: usize) {

@@ -274,11 +274,86 @@ pub struct TextConfig {
     #[serde(default)]
     pub moe_intermediate_size: Option<usize>,
     pub layer_types: Vec<String>,
+    /// The full-attention layers' shapes as transformers 5.15+ writes them:
+    /// `{"<layer index>": {"head_dim": H, "num_key_value_heads": K}}`, in
+    /// place of `global_head_dim` / `num_global_key_value_heads`
+    /// (Blaizzy/mlx-vlm#2719). Folded into those two fields by
+    /// [`TextConfig::apply_per_layer_config`], which every parse site calls;
+    /// its presence also selects the global KV-head count for full-attention
+    /// layers ([`TextConfig::num_kv_heads_for_layer`]).
+    #[serde(default)]
+    pub per_layer_config: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     pub quantization: Option<QuantizationArgs>,
 }
 
 impl TextConfig {
+    /// Overwrite `global_head_dim` and `num_global_key_value_heads` with the
+    /// shape `per_layer_config` gives the full-attention layers. A config
+    /// without the block is left exactly as parsed.
+    ///
+    /// Port of `apply_per_layer_config` in
+    /// <https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/gemma4/config.py>
+    /// (Blaizzy/mlx-vlm#2719); the rules and the error texts are in
+    /// [`mlxcel_core::gemma4_per_layer`]. Idempotent, so a config that is
+    /// serialized and parsed again resolves to the same shape.
+    ///
+    /// Used by: [`ModelArgs::text_args`] and [`ModelArgs::validate_text_config`]
+    /// (Gemma 4 text, VLM, Unified, tensor-parallel), DiffusionGemma
+    /// (`diffusion_gemma::ModelArgs::text_args`) and the tensor-parallel
+    /// batching probe (`gemma4_force_no_batch`).
+    pub(crate) fn apply_per_layer_config(&mut self) -> Result<(), String> {
+        let layer_types: Vec<&str> = self.layer_types.iter().map(String::as_str).collect();
+        let resolved =
+            mlxcel_core::gemma4_per_layer::gemma4_global_attention_from_per_layer_config(
+                self.per_layer_config.as_ref(),
+                &layer_types,
+                self.head_dim,
+                self.num_key_value_heads,
+            )?;
+        if let Some((head_dim, kv_heads)) = resolved {
+            self.global_head_dim = Some(head_dim);
+            self.num_global_key_value_heads = Some(kv_heads);
+        }
+        Ok(())
+    }
+
+    /// Restate `per_layer_config` as one entry per full-attention layer
+    /// carrying the current `global_head_dim` / `num_global_key_value_heads`.
+    /// A config without the block is left alone.
+    ///
+    /// For a caller that edits the resolved shape and serializes the config
+    /// again: without this, the next parse would re-apply the checkpoint's
+    /// original entries over the edit.
+    ///
+    /// Used by: the tensor-parallel Gemma 4 runtime (`local_gemma4_args`),
+    /// which divides the KV-head counts by the rank count.
+    pub(crate) fn restate_per_layer_config(&mut self) {
+        if self.per_layer_config.is_none() {
+            return;
+        }
+        let head_dim = self.global_head_dim.unwrap_or(self.head_dim);
+        let kv_heads = self
+            .num_global_key_value_heads
+            .unwrap_or(self.num_key_value_heads);
+        let restated = self
+            .layer_types
+            .iter()
+            .enumerate()
+            .filter(|(_, layer_type)| layer_type.as_str() == "full_attention")
+            .map(|(layer, _)| {
+                (
+                    layer.to_string(),
+                    serde_json::json!({
+                        "head_dim": head_dim,
+                        "num_key_value_heads": kv_heads,
+                    }),
+                )
+            })
+            .collect();
+        self.per_layer_config = Some(restated);
+    }
+
     /// Whether MTP verify must reproduce classic decode one query row at a
     /// time, which restricts it to B=1 linear blocks on rotating-buffered
     /// caches. The 31B policy is unchanged on every backend; 12B is enabled
@@ -391,8 +466,14 @@ impl TextConfig {
         }
     }
 
+    /// A full-attention layer takes `num_global_key_value_heads` when
+    /// `attention_k_eq_v` is set or the config carried `per_layer_config`
+    /// (upstream `Attention.__init__`, Blaizzy/mlx-vlm#2719); otherwise, and
+    /// on every sliding layer, the base `num_key_value_heads`.
     fn num_kv_heads_for_layer(&self, layer_idx: usize) -> i32 {
-        if self.attention_k_eq_v && !self.is_sliding_layer(layer_idx) {
+        if (self.attention_k_eq_v || self.per_layer_config.is_some())
+            && !self.is_sliding_layer(layer_idx)
+        {
             self.num_global_key_value_heads
                 .unwrap_or(self.num_key_value_heads) as i32
         } else {
@@ -441,9 +522,18 @@ pub struct ModelArgs {
 }
 
 impl ModelArgs {
+    /// The parsed `text_config`, with `per_layer_config` already applied.
+    ///
+    /// Panics on a `text_config` that does not parse or whose
+    /// `per_layer_config` is not one this model can represent. A loader
+    /// calls [`Self::validate_text_config`] first, so a bad checkpoint is a
+    /// load error rather than a panic here.
     pub fn text_args(&self) -> TextConfig {
         let mut config: TextConfig =
             serde_json::from_value(self.text_config.clone()).expect("Failed to parse text_config");
+        config
+            .apply_per_layer_config()
+            .expect("Failed to apply per_layer_config");
         if config.quantization.is_none()
             && let Some(ref q) = self.quantization
         {
@@ -460,6 +550,20 @@ impl ModelArgs {
             });
         }
         config
+    }
+
+    /// Check what [`Self::text_args`] would panic on: a `text_config` that
+    /// does not parse, or a `per_layer_config` this model cannot represent
+    /// (the upstream message, see [`TextConfig::apply_per_layer_config`]).
+    ///
+    /// Used by: `Gemma4Model::load`, `Gemma4Model::from_weights`,
+    /// `Gemma4StageModel::from_filtered_weights`, the Gemma 4 VLM and
+    /// Unified loaders, and the tensor-parallel Gemma 4 runtime, each right
+    /// after parsing `config.json`.
+    pub fn validate_text_config(&self) -> Result<(), String> {
+        let mut config: TextConfig = serde_json::from_value(self.text_config.clone())
+            .map_err(|e| format!("Failed to parse text_config: {e}"))?;
+        config.apply_per_layer_config()
     }
 
     pub fn eos_token_ids(&self) -> Vec<i32> {
@@ -1324,10 +1428,16 @@ impl Cache {
     /// leaves it fresh, so any per-layer operation that follows a restore has
     /// to tolerate an empty cache rather than assume a populated one.
     ///
+    /// A full-attention layer is asked about every buffer, not about `keys`
+    /// alone: under symmetric `Turbo4` it holds K packed and has no `keys`,
+    /// and reading that as "empty" would skip the truncation of a populated
+    /// layer and leave it covering the whole snapshot (issue #3250). A ring
+    /// keeps `keys` in both layouts it can hold.
+    ///
     /// Used by: Gemma 4 [`Self::truncate_to`].
     pub(crate) fn is_populated(&self) -> bool {
         match self {
-            Self::Standard(cache) => cache.keys.is_some(),
+            Self::Standard(cache) => !cache.snapshot_parts().holds_no_rows(),
             Self::Rotating(cache) => cache.keys.is_some(),
         }
     }
@@ -4975,6 +5085,7 @@ impl Gemma4Model {
         let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
+        args.validate_text_config()?;
         let config_value: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse sanitized config.json: {}", e))?;
 
@@ -5009,6 +5120,7 @@ impl Gemma4Model {
     }
 
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
+        args.validate_text_config()?;
         let config = args.text_args();
         let text_model = Gemma4TextModel::from_weights(weights, &config, "language_model.model")?;
         let eos_token_ids = {
@@ -5282,6 +5394,7 @@ impl Gemma4StageModel {
         let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
+        args.validate_text_config()?;
         let config_value: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse sanitized config.json: {}", e))?;
 
@@ -5323,6 +5436,7 @@ impl Gemma4StageModel {
         stage_index: usize,
         weight_backing: super::sanitize::Gemma4WeightBacking,
     ) -> Result<Self, String> {
+        args.validate_text_config()?;
         let config = args.text_args();
         // Same load-time window check as `Gemma4TextModel::from_weights`:
         // the stage cache builder casts `sliding_window` too (issue #2790).
@@ -7702,14 +7816,17 @@ mod gemma4_unified_mask_tests {
         );
     }
 
-    /// Prompt-cache donation under `--kv-cache-mode fp16+turbo4` must say why
-    /// it skips: the mode. `Turbo4Asym` keeps V in `v_packed`, so a populated
-    /// cache holds keys and no values, and `snapshot_into` used to report "has
-    /// only one of keys/values" because it checked the pairing before the mode
-    /// (issue #2422). Both cache kinds Gemma 4 donates go through the same
-    /// `Cache::snapshot_into` call as `snapshot_sequence_state`.
+    /// Prompt-cache donation under `--kv-cache-mode fp16+turbo4` is decided by
+    /// the mode, not by what the mode leaves in `keys` and `values`.
+    /// `Turbo4Asym` keeps V in `v_packed`, so a populated cache holds keys and
+    /// no values, and `snapshot_into` used to report "has only one of
+    /// keys/values" because it checked the pairing before the mode (issue
+    /// #2422). Since issue #3250 that state is donated, packed V included,
+    /// for both cache kinds Gemma 4 holds; they go through the same
+    /// `Cache::snapshot_into` call as `snapshot_sequence_state`. A mode that
+    /// is still not carried is refused by name.
     #[test]
-    fn turbo4_snapshot_donation_names_the_mode() {
+    fn turbo4_snapshot_donation_is_decided_by_the_mode() {
         use mlxcel_core::cache::KVCacheMode;
         const H: i32 = 2;
         const D: i32 = 64;
@@ -7725,14 +7842,7 @@ mod gemma4_unified_mask_tests {
             mlxcel_core::astype(&arr, mlxcel_core::dtype::BFLOAT16)
         }
 
-        let mut caches = [
-            Cache::Rotating(RotatingKVCache::new_with_mode(
-                WINDOW,
-                KVCacheMode::Turbo4Asym,
-            )),
-            Cache::Standard(KVCache::new_with_mode(KVCacheMode::Turbo4Asym)),
-        ];
-        for cache in caches.iter_mut() {
+        fn fill(cache: &mut Cache) {
             let _ = match cache {
                 Cache::Rotating(cache) => {
                     cache.update_and_fetch(bf16_tensor(0.0), bf16_tensor(1.0))
@@ -7743,23 +7853,64 @@ mod gemma4_unified_mask_tests {
             };
         }
 
-        for (idx, cache) in caches.iter().enumerate() {
+        let mut caches = [
+            (
+                "rotating",
+                Cache::Rotating(RotatingKVCache::new_with_mode(
+                    WINDOW,
+                    KVCacheMode::Turbo4Asym,
+                )),
+            ),
+            (
+                "standard",
+                Cache::Standard(KVCache::new_with_mode(KVCacheMode::Turbo4Asym)),
+            ),
+        ];
+        for (idx, (kind, cache)) in caches.iter_mut().enumerate() {
+            fill(cache);
+            let prefix = format!("layer{idx}");
+            let mut snapshot = ModelStateSnapshot::new("gemma4", TOKENS as usize);
+            cache
+                .snapshot_into(&mut snapshot, &prefix)
+                .unwrap_or_else(|error| {
+                    panic!("{prefix}: a Turbo4Asym {kind} cache is donated: {error}")
+                });
+            assert!(
+                snapshot.tensor(&format!("{prefix}.{kind}.keys")).is_some()
+                    && snapshot
+                        .tensor(&format!("{prefix}.{kind}.v_packed"))
+                        .is_some(),
+                "{prefix}: the snapshot holds the keys and the packed values"
+            );
+            assert!(
+                snapshot
+                    .tensor(&format!("{prefix}.{kind}.values"))
+                    .is_none(),
+                "{prefix}: Turbo4Asym holds no FP16 values to store"
+            );
+        }
+
+        for (mode, name) in [
+            (KVCacheMode::Turbo4Delegated, "Turbo4Delegated"),
+            (KVCacheMode::Turbo3Asym, "Turbo3Asym"),
+        ] {
+            let mut cache = Cache::Standard(KVCache::new_with_mode(mode));
+            fill(&mut cache);
             let mut snapshot = ModelStateSnapshot::new("gemma4", TOKENS as usize);
             let error = cache
-                .snapshot_into(&mut snapshot, &format!("layer{idx}"))
-                .expect_err("a populated Turbo4Asym cache must not be donated");
+                .snapshot_into(&mut snapshot, "layer0")
+                .expect_err("a mode a snapshot does not carry must not be donated");
             assert!(
-                error.contains("Turbo4Asym")
-                    && error.contains("not supported by model-state snapshots"),
-                "layer{idx}: the skip reason must name the mode, got: {error}"
+                error.contains(name) && error.contains("not supported by model-state snapshots"),
+                "{name}: the skip reason must name the mode, got: {error}"
             );
             assert!(
                 !error.contains("only one of keys/values"),
-                "layer{idx}: misleading skip reason: {error}"
+                "{name}: misleading skip reason: {error}"
             );
             assert!(
                 snapshot.is_empty(),
-                "layer{idx}: a refused snapshot stores nothing"
+                "{name}: a refused snapshot stores nothing"
             );
         }
 

@@ -579,6 +579,17 @@ std::unique_ptr<MlxArray> qwen4_hyper_gate(const MlxArray& x, int32_t count);
 std::unique_ptr<MlxArray> qwen4_hyper_mix(const MlxArray& projected, const MlxArray& normed);
 std::unique_ptr<MlxArray> qwen4_hyper_inject(const MlxArray& branch, const MlxArray& weights, const MlxArray& hyper);
 std::unique_ptr<MlxArray> compiled_scaled_rms_norm(const MlxArray& x, const MlxArray& scale, float eps);
+// Raon_mHC decode-step site graphs (issue #3458): the eager ops of
+// `models/raon_mhc.rs` replayed from one compiled tape each, bit for bit.
+void raon_mhc_route_aggregate(
+    const MlxArray& streams, const MlxArray& proj, const MlxArray& alpha, const MlxArray& bias,
+    const MlxArray& eps, const MlxArray& post_factor, const MlxArray& basis,
+    const MlxArray& basis_t, const MlxArray& chart0, const MlxArray& identity,
+    const MlxArray& gamma, std::unique_ptr<MlxArray>& x_out,
+    std::unique_ptr<MlxArray>& h_post_out, std::unique_ptr<MlxArray>& h_res_out);
+std::unique_ptr<MlxArray> raon_mhc_mix(
+    const MlxArray& streams, const MlxArray& branch, const MlxArray& h_post,
+    const MlxArray& h_res);
 std::unique_ptr<MlxArray> compiled_silu(const MlxArray& x);
 
 // Compiled gelu_approx: despite the name, exact erf GELU
@@ -2792,6 +2803,12 @@ std::unique_ptr<MlxArray> steel_outputs_take_cold(Turbo4DelegatedSteelOutputs& o
 std::unique_ptr<MlxArray> steel_outputs_take_hot(Turbo4DelegatedSteelOutputs& o);
 
 // Fused paged-attention decode kernel launcher (epic #116 Phase 6, #123).
+std::unique_ptr<MlxArray> turbo_packed_attention(
+    const MlxArray& q, const MlxArray& k, const MlxArray& kn,
+    const MlxArray& vp, const MlxArray& vr, const MlxArray& hot,
+    const MlxArray& cb, float scale, bool packed_k);
+bool turbo_packed_attention_available();
+
 // Wraps `mlxcel::turbo::paged_attention_decode`. Reads scattered KV blocks out
 // of the global pool via the block table with no separate gather copy. `q` is
 // `[B, Hq, 1, D]` f32; `k_pool` / `v_pool` are `[num_blocks, block_size, Hkv,
@@ -2964,6 +2981,25 @@ std::unique_ptr<MlxArray> array_weak_upgrade(const MlxWeakArray& w);
 
 // CUDA weight-upload counters of `Load::eval_gpu` (#1564); false without CUDA.
 bool weight_load_transfer_stats(rust::Slice<uint64_t> out);
+
+// CUDA graphs launched so far and the default device's two per-graph budgets
+// (lablup/mlxcel#3387); false without CUDA.
+bool cuda_graph_commit_stats(rust::Slice<uint64_t> out);
+
+// What the CUDA encoder counts toward the byte budget for a `data_size`
+// element input of which a kernel reads `rows_read` of `rows` leading rows
+// (lablup/mlxcel#3387); `data_size` without CUDA.
+uint64_t cuda_graph_counted_input_elements(
+    uint64_t data_size, uint64_t rows_read, uint64_t rows);
+
+// Hand the PTX disk cache the gid whose write access on a cache path
+// component counts as the user's own, or a negative value for none (#3503).
+// A no-op without the CUDA backend and on Windows.
+void set_ptx_cache_trusted_group(int64_t gid);
+
+// The same for the ROCm overlay's hsaco disk cache (#3527). A no-op without
+// the ROCm backend and on Windows.
+void set_hsaco_cache_trusted_group(int64_t gid);
 
 std::unique_ptr<MlxArray> inplace_slice_write(
     const MlxArray& dst,

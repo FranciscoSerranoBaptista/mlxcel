@@ -28,12 +28,14 @@ pub mod chat_template;
 pub mod chat_template_json;
 pub mod chat_template_kwargs;
 pub mod cli_input;
+pub(crate) mod clock;
 pub(crate) mod completion_control;
 mod config;
 pub mod conversation_store;
 mod cors;
 pub mod decision_model;
 pub mod decision_worker;
+mod deepseek_vl2_chat;
 pub(crate) mod diffusion_worker;
 pub(crate) mod dry_breakers;
 pub mod embedding_model;
@@ -90,6 +92,7 @@ pub mod router_presets;
 pub mod router_server;
 pub mod routes;
 pub mod runtime_settings;
+pub(crate) mod shutdown;
 pub mod slot_persist;
 pub mod slots_state;
 pub mod speculative_dispatch;
@@ -139,9 +142,9 @@ pub use cli_input::{
     env_fallback_prompt_cache_min_prefix, env_fallback_prompt_cache_snapshot_capacity_bytes,
     env_fallback_prompt_cache_snapshot_max_entries, env_fallback_prompt_cache_snapshot_ttl,
     env_fallback_prompt_cache_ttl, env_fallback_reasoning_budget, env_fallback_reranker_model,
-    env_fallback_settings_endpoint, env_fallback_ubatch_size, kv_mode_for_batch, long_cli_flag_in,
-    long_cli_flag_was_set, resolve_batch_kv_quant_config, resolve_compat_toggle,
-    resolve_kv_cache_mode, resolve_n_parallel,
+    env_fallback_settings_endpoint, env_fallback_ubatch_size, env_fallback_value_less_server_flags,
+    kv_mode_for_batch, long_cli_flag_in, long_cli_flag_was_set, resolve_batch_kv_quant_config,
+    resolve_compat_toggle, resolve_kv_cache_mode, resolve_n_parallel,
 };
 pub use config::{
     DEFAULT_KV_ADMISSION_WATERMARK, MAX_KV_ADMISSION_WATERMARK, clamp_kv_admission_watermark,
@@ -194,7 +197,13 @@ mod got_chat_template_tests;
 mod plamo2_vl_chat_template_tests;
 
 #[cfg(test)]
+mod unlimited_ocr_chat_template_tests;
+
+#[cfg(test)]
 mod minicpm_chat_template_tests;
+
+#[cfg(test)]
+mod image_geometry_route_tests;
 
 #[cfg(test)]
 mod llama_compat_tests;
