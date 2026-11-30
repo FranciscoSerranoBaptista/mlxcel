@@ -236,6 +236,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::GlmMoeDsa => "glm_moe_dsa",
         ModelType::Ernie45 | ModelType::PaddleOcrVL => "ernie4_5",
         ModelType::DotsOcrVL => "qwen2",
+        ModelType::OxrVL => "qwen3",
         // Falcon-OCR has no separate text backbone: the early-fusion decoder is
         // the model. TP refuses VLM-kind models before this table is read.
         ModelType::FalconOcrVL => "falcon_ocr",
@@ -339,6 +340,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // unsupported-architecture error before any TP load is attempted.
         // This arm keeps the dispatch table total.
         ModelType::GptBigCode => "gpt_bigcode",
+        ModelType::GptJ => "gptj",
         // GPT-NeoX is in the same position as GPT-BigCode above:
         // `generate_shard_plan` has no `gpt_neox` arm and falls into its
         // generic `_ =>` case, and the refusal comes from
@@ -394,6 +396,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::TeleChat3 => "telechat3",
         ModelType::StarCoder2 => "starcoder2",
         ModelType::Mellum => "mellum",
+        ModelType::Flint => "flint",
         ModelType::Laguna => "laguna",
         ModelType::Limite => "limite",
         ModelType::MiniCPM | ModelType::MiniCPMOVLM => "minicpm",
@@ -408,6 +411,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::Jamba => "jamba",
         ModelType::FalconH1 => "falcon_h1",
         ModelType::Lfm2 => "lfm2",
+        ModelType::Lfm3 => "lfm3",
         ModelType::Lfm2Moe => "lfm2_moe",
         // LFM2-VL's text backbone is LFM2; TP is refused for VLM-kind models
         // earlier, this keeps the dispatch table total.
@@ -439,6 +443,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::KimiK3 | ModelType::KimiK3VLM => "kimi_k3",
         // Raon-1 mini is not TP-enabled; this arm keeps the dispatch table total.
         ModelType::Raon1Mini => "raon1_mini",
+        ModelType::Raon1Nano => "raon1_nano",
         // Kimi-VL / Kimi-VL 2.5 use a DeepSeek-V3-style MoE text backbone.
         ModelType::KimiVL | ModelType::KimiK25 => "deepseek_v3",
         ModelType::LongcatFlash | ModelType::LongcatFlashNgram => "longcat_flash",
@@ -511,6 +516,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // placeholder keeps the dispatch table total; the planner's
         // supported-architecture validation rejects this string.
         ModelType::GotOcrVLM => "got",
+        ModelType::NemotronParseV35VLM => "nemotron_parse_v3_5",
         // Text-only Youtu-LLM is not tensor-parallel enabled either: its MLA
         // decoder has no sharded runtime. The planner's supported-architecture
         // validation rejects this string before any TP load is attempted; the
@@ -519,6 +525,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // MiniCPM-V 4.6 uses Qwen3.5 backbone; TP is not supported for VLM-kind
         // models and the loader refuses TP routing earlier. Return placeholder.
         ModelType::MiniCPMV46VLM => "minicpmv4_6",
+        ModelType::MiniCPMOcrVLM => "minicpm_ocr",
         // DiffusionGemma is not supported by tensor-parallel inference (the
         // planner's supported-architecture validation rejects this string
         // before any TP load is attempted).

@@ -204,6 +204,9 @@ pub mod exaone_moe;
 pub mod falcon_h1;
 pub mod falcon_ocr;
 pub mod falcon_ocr_rope;
+pub mod flint;
+mod flint_config;
+mod flint_sanitize;
 pub mod florence2;
 pub mod gemma;
 pub mod gemma2;
@@ -227,6 +230,7 @@ pub mod gpt_bigcode;
 pub mod gpt_neox;
 pub mod gpt_oss;
 pub(crate) mod gpt_oss_common;
+pub mod gptj;
 pub mod granite;
 pub mod granitemoehybrid;
 pub mod helium;
@@ -256,6 +260,7 @@ pub mod laguna_sanitize;
 pub mod laguna_speculative;
 pub mod lfm2;
 pub mod lfm2_embedding;
+pub mod lfm3;
 pub mod lille_130m;
 pub mod limite;
 pub(crate) mod limite_layers;
@@ -300,6 +305,7 @@ pub mod nemotron;
 pub mod nemotron_h;
 pub mod nemotron_nas;
 pub mod nemotron_parse;
+pub mod nemotron_parse_v35;
 pub mod nemotron_voicechat;
 pub mod olmo;
 pub mod olmo2;
@@ -342,6 +348,8 @@ mod raon1_mini_config;
 pub(crate) mod raon1_mini_moe;
 mod raon1_mini_quant;
 pub(crate) mod raon1_mini_sanitize;
+pub(crate) mod raon1_nano;
+mod raon1_nano_sanitize;
 pub(crate) mod raon_mhc;
 pub(crate) mod raon_rda;
 pub mod reasoning_effort_steering;
@@ -441,6 +449,7 @@ pub use gpt_bigcode::GptBigCodeModel;
 pub use gpt_neox::GptNeoxModel;
 pub use gpt_oss::{GptOssModel, GptOssWrapper};
 pub use gpt2::Gpt2Model;
+pub use gptj::GptJModel;
 pub use granite::GraniteModel;
 pub use granitemoehybrid::GraniteMoeHybridModel;
 pub use helium::HeliumModel;
@@ -459,6 +468,7 @@ pub use klear::KlearModel;
 pub use kolibri1::Kolibri1Model;
 pub use laguna::{LagunaModel, LagunaWrapper};
 pub use lfm2::Lfm2Model;
+pub use lfm3::Lfm3Model;
 pub use lille_130m::Lille130mModel;
 pub use limite::{LimiteModel, LimiteWrapper};
 pub use llada2_moe::Llada2MoeModel;
@@ -623,6 +633,7 @@ pub enum ModelType {
     CohereCompassVLM,  // Cohere Compass / North-Micro-Vision (Qwen3-VL tower + Command decoder)
     PaddleOcrVL,       // PaddleOCR-VL (NaViT vision + ERNIE-4.5 w/ MRoPE)
     DotsOcrVL,         // dots.ocr (dots_vit ViT + Qwen2 text decoder)
+    OxrVL,             // OXR (SigLIP2 NaViT + Qwen3 text decoder)
     FalconOcrVL,       // Falcon-OCR (early-fusion patch projector, no vision tower)
     JinaVLM,           // Jina VLM (SigLIP-class ViT + Molmo-style connector + Qwen2 text)
     Glm4v,             // GLM-4V (GLM-4V ViT + GLM-4 text w/ sectioned MRoPE)
@@ -645,6 +656,7 @@ pub enum ModelType {
     Idefics2, // Idefics2 (idefics2): SigLIP + perceiver-resampler connector + Mistral text
     MiniCPMOVLM, // MiniCPM-o (dynamic SigLIP + resampler + Qwen3-VL text)
     MiniCPMV46VLM, // MiniCPM-V 4.6 (SigLIP + VitMerger + Merger + Qwen3.5 text)
+    MiniCPMOcrVLM, // MiniCPM-OCR 1.0 (sliced pages + Qwen3.5 text)
     Moondream3VLM, // Moondream3 (custom ViT + custom text decoder, query/caption image path)
     Moondream2VLM, // Moondream2 (SigLIP-style ViT + Phi text decoder + crop tiling)
     /// Florence-2 (`florence2`): DaViT vision tower + BART encoder-decoder
@@ -655,6 +667,8 @@ pub enum ModelType {
     /// neck + pre-norm mBART decoder. Encoder-decoder (seq2seq), served on
     /// the same dedicated paths as Florence-2.
     NemotronParseVLM,
+    /// Nemotron 3.5 Parse (C-RADIOv4 visual prefix and causal GQA decoder).
+    NemotronParseV35VLM,
     Gemma3n,    // Gemma 3n (text-only)
     Gemma3nVLM, // Gemma 3n VLM (MobileNetV5 + Gemma3n)
     Phi,        // Phi 1/2
@@ -683,7 +697,8 @@ pub enum ModelType {
     Mixtral,
     Qwen2Moe,
     OLMoE,
-    Dbrx, // Databricks DBRX (fused clipped QKV, norm-attn-norm, w1/v1/w2 experts)
+    Dbrx,  // Databricks DBRX (fused clipped QKV, norm-attn-norm, w1/v1/w2 experts)
+    Flint, // RecursiveSI Flint (Laguna-shaped sliding/full MoE, sinks on every layer, FP32 head)
 
     // DeepSeek family
     DeepSeek,
@@ -782,6 +797,7 @@ pub enum ModelType {
     // GPT-2 lineage
     Gpt2,       // GPT-2 (learned absolute position embeddings, Conv1D weight layout)
     GptBigCode, // GPT-BigCode (StarCoder / SantaCoder: GPT-2 block with multi-query attention)
+    GptJ,       // GPT-J (shared norm, parallel residual, partial traditional RoPE)
     GptNeoX,    // GPT-NeoX (EleutherAI Pythia: interleaved per-head QKV, partial RoPE)
     NanoChat,   // nanochat (weightless RMSNorm, relu^2 MLP, mirrored RoPE, softcapped logits)
     Nanbeige,   // Nanbeige4.2 looped Llama decoder (shared layer stack run num_loops times)
@@ -823,6 +839,7 @@ pub enum ModelType {
 
     // Liquid Foundation Models (short-conv + attention hybrid)
     Lfm2,
+    Lfm3,
     Lfm2Moe,
     Lfm2VL, // LFM2-VL (lfm2_vl): packed-patch SigLIP2 ViT + LFM2 hybrid text
 
@@ -847,6 +864,10 @@ pub enum ModelType {
     /// KRAFTON Raon-1 mini (4-stream Raon_mHC residual, RDA gated-delta +
     /// NoPE gated MLA, SiTU MLP, sigmoid-routed MXFP8 MoE).
     Raon1Mini,
+    /// KRAFTON Raon-1 nano (Raon-1 mini's residual and mixers, a dense SiLU
+    /// MLP in every layer, per-layer embeddings, tied head; runs on
+    /// `Raon1MiniModel`, issue #3438).
+    Raon1Nano,
     KimiK3, // Kimi K3 text backbone (fused-QKV KDA + gated NoPE-MLA + latent SiTU MoE + AttnRes)
     KimiK3VLM, // Kimi K3 VLM (MoonViT3D tower + patchmergerv2 projector + the K3 backbone)
     KimiVL, // Kimi-VL (MoonViT vision encoder + DeepSeek-V3-style MoE text)
@@ -960,6 +981,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::CohereCompassVLM,
     ModelType::PaddleOcrVL,
     ModelType::DotsOcrVL,
+    ModelType::OxrVL,
     ModelType::FalconOcrVL,
     ModelType::JinaVLM,
     ModelType::Glm4v,
@@ -976,10 +998,12 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Idefics2,
     ModelType::MiniCPMOVLM,
     ModelType::MiniCPMV46VLM,
+    ModelType::MiniCPMOcrVLM,
     ModelType::Moondream3VLM,
     ModelType::Moondream2VLM,
     ModelType::Florence2VLM,
     ModelType::NemotronParseVLM,
+    ModelType::NemotronParseV35VLM,
     ModelType::Gemma3n,
     ModelType::Gemma3nVLM,
     ModelType::Phi,
@@ -1004,6 +1028,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Qwen2Moe,
     ModelType::OLMoE,
     ModelType::Dbrx,
+    ModelType::Flint,
     // DeepSeek family
     ModelType::DeepSeek,
     ModelType::DeepSeekV2,
@@ -1060,6 +1085,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     // GPT-2 lineage
     ModelType::Gpt2,
     ModelType::GptBigCode,
+    ModelType::GptJ,
     ModelType::GptNeoX,
     ModelType::NanoChat,
     ModelType::Talkie,
@@ -1093,6 +1119,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::FalconH1,
     // Liquid Foundation Models
     ModelType::Lfm2,
+    ModelType::Lfm3,
     ModelType::Lfm2Moe,
     ModelType::Lfm2VL,
     ModelType::Inkling,
@@ -1108,6 +1135,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::KimiLinear,
     ModelType::KimiK3,
     ModelType::Raon1Mini,
+    ModelType::Raon1Nano,
     ModelType::KimiK3VLM,
     ModelType::KimiVL,
     ModelType::KimiK25,
@@ -1196,6 +1224,7 @@ impl ModelType {
             ModelType::CohereCompassVLM => ("Cohere Compass / North-Micro-Vision", "Other VLM"),
             ModelType::PaddleOcrVL => ("PaddleOCR-VL", "PaddleOCR VLM"),
             ModelType::DotsOcrVL => ("dots.ocr (dots_vit + Qwen2)", "Other VLM"),
+            ModelType::OxrVL => ("OXR (SigLIP2 NaViT + Qwen3)", "Other VLM"),
             ModelType::FalconOcrVL => ("Falcon-OCR (early fusion)", "Other VLM"),
             ModelType::JinaVLM => (
                 "Jina VLM (SigLIP-so400m + 2x2 attention pooling + Qwen2 text)",
@@ -1363,6 +1392,10 @@ impl ModelType {
                 "Raon-1 mini (mHC streams, RDA + NoPE MLA, MXFP8 SiTU MoE, reasoning-effort steering)",
                 "MoE (other)",
             ),
+            ModelType::Raon1Nano => (
+                "Raon-1 nano (mHC streams, RDA + NoPE MLA, dense SiLU MLP, per-layer embeddings)",
+                "Hybrid",
+            ),
             ModelType::KimiK3VLM => ("Kimi K3 VLM (MoonViT3D + K3 latent MoE)", "Kimi VLM"),
             ModelType::KimiVL => ("Kimi-VL (MoonViT + DeepSeek-V3 MoE)", "Kimi VLM"),
             ModelType::KimiK25 => ("Kimi-VL 2.5 (MoonViT + DeepSeek-V3 MoE)", "Kimi VLM"),
@@ -1387,9 +1420,13 @@ impl ModelType {
             ModelType::FalconH1 => ("Falcon-H1 (Mamba2 + Attention parallel hybrid)", "Falcon"),
 
             // ----- Liquid Foundation Models -----
-            ModelType::Lfm2 => ("LFM2 (short-conv + attention hybrid)", "LFM2"),
-            ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "LFM2"),
-            ModelType::Lfm2VL => ("LFM2-VL (packed-patch ViT + LFM2 hybrid text)", "LFM2"),
+            ModelType::Lfm2 => ("LFM2 (short-conv + attention hybrid)", "Liquid"),
+            ModelType::Lfm3 => (
+                "LFM3 (gated full/sliding attention and short conv)",
+                "Liquid",
+            ),
+            ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "Liquid"),
+            ModelType::Lfm2VL => ("LFM2-VL (packed-patch ViT + LFM2 hybrid text)", "Liquid"),
             ModelType::Inkling => (
                 "Inkling (relative-bias attention + shared-expert MoE)",
                 "Inkling",
@@ -1482,6 +1519,7 @@ impl ModelType {
                 "GPT-BigCode (StarCoder / SantaCoder, multi-query attention)",
                 "Specialized",
             ),
+            ModelType::GptJ => ("GPT-J (EleutherAI GPT-J and GPT4All-J)", "Specialized"),
             ModelType::GptNeoX => (
                 "GPT-NeoX (EleutherAI Pythia, partial RoPE, parallel residual)",
                 "Specialized",
@@ -1501,6 +1539,7 @@ impl ModelType {
             ),
             ModelType::StarCoder2 => ("StarCoder 2", "Specialized"),
             ModelType::Mellum => ("Mellum 2 (JetBrains code)", "Specialized"),
+            ModelType::Flint => ("Flint (RecursiveSI hybrid MoE)", "MoE (other)"),
             ModelType::Laguna => ("Laguna XS / S (Poolside code, hybrid MoE)", "Specialized"),
             ModelType::Limite => ("Paradigma Limite (MUDD, sliding/global)", "Specialized"),
             ModelType::StableLM => ("StableLM", "Specialized"),
@@ -1579,12 +1618,20 @@ impl ModelType {
                 "Florence-2 (DaViT + BART seq2seq, task prompts)",
                 "Other VLM",
             ),
+            ModelType::NemotronParseV35VLM => (
+                "Nemotron 3.5 Parse (C-RADIOv4 + causal GQA OCR)",
+                "Other VLM",
+            ),
             ModelType::NemotronParseVLM => (
                 "Nemotron-Parse (C-RADIO ViT-H + mBART seq2seq OCR)",
                 "Other VLM",
             ),
             ModelType::MiniCPMOVLM => (
                 "MiniCPM-o (dynamic SigLIP + resampler + Qwen3-VL text)",
+                "Other VLM",
+            ),
+            ModelType::MiniCPMOcrVLM => (
+                "MiniCPM-OCR 1.0 (minicpm_ocr; sliced SigLIP + Qwen3.5 text)",
                 "Other VLM",
             ),
             ModelType::MiniCPMV46VLM => (
@@ -1693,6 +1740,7 @@ mod metadata_tests {
             CohereCompassVLM,
             PaddleOcrVL,
             DotsOcrVL,
+            OxrVL,
             FalconOcrVL,
             JinaVLM,
             Glm4v,
@@ -1709,10 +1757,12 @@ mod metadata_tests {
             Idefics2,
             MiniCPMOVLM,
             MiniCPMV46VLM,
+            MiniCPMOcrVLM,
             Moondream3VLM,
             Moondream2VLM,
             Florence2VLM,
             NemotronParseVLM,
+            NemotronParseV35VLM,
             Gemma3n,
             Gemma3nVLM,
             Phi,
@@ -1782,12 +1832,14 @@ mod metadata_tests {
             OpenElm,
             Gpt2,
             GptBigCode,
+            GptJ,
             GptNeoX,
             NanoChat,
             Talkie,
             Nanbeige,
             StarCoder2,
             Mellum,
+            Flint,
             Laguna,
             Limite,
             Helium,
@@ -1810,6 +1862,7 @@ mod metadata_tests {
             NemotronNAS,
             FalconH1,
             Lfm2,
+            Lfm3,
             Lfm2Moe,
             Lfm2VL,
             Inkling,
@@ -1822,6 +1875,7 @@ mod metadata_tests {
             KimiLinear,
             KimiK3,
             Raon1Mini,
+            Raon1Nano,
             KimiK3VLM,
             KimiVL,
             KimiK25,
@@ -2059,3 +2113,6 @@ mod mixed_cache_batched_decode_tests;
 #[cfg(test)]
 #[path = "model_owned_kv_mode_tests.rs"]
 mod model_owned_kv_mode_tests;
+
+#[cfg(test)]
+mod flint_tests;

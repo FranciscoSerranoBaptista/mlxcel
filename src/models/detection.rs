@@ -1088,6 +1088,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "talkie" => Ok(ModelType::Talkie),
         "nanbeige" => Ok(ModelType::Nanbeige),
         "gpt_bigcode" => Ok(ModelType::GptBigCode),
+        "gptj" => Ok(ModelType::GptJ),
         "gpt_neox" => Ok(ModelType::GptNeoX),
         "helium" => Ok(ModelType::Helium),
         "lille-130m" | "lille_130m" => Ok(ModelType::Lille130m),
@@ -1095,6 +1096,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "telechat3" => Ok(ModelType::TeleChat3),
         "starcoder2" => Ok(ModelType::StarCoder2),
         "mellum" => Ok(ModelType::Mellum),
+        "flint" => Ok(ModelType::Flint),
         "laguna" => Ok(ModelType::Laguna),
         "limite" => Ok(ModelType::Limite),
         "minicpm" => Ok(ModelType::MiniCPM),
@@ -1114,6 +1116,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "jamba" => Ok(ModelType::Jamba),
         "falcon_h1" => Ok(ModelType::FalconH1),
         "lfm2" => Ok(ModelType::Lfm2),
+        "lfm3" => Ok(ModelType::Lfm3),
         "lfm2_vl" | "lfm2-vl" => Ok(ModelType::Lfm2VL),
         "lfm2_moe" => Ok(ModelType::Lfm2Moe),
         // A directory holding only the native `mtp.safetensors` head (no
@@ -1164,6 +1167,9 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // The vendor MLX export shares this model_type; `Raon1MiniConfig`
         // rejects it by name at load (#3437).
         "raon1_mini" => Ok(ModelType::Raon1Mini),
+        // The MLX export (`raon_weight_format: mlx`) shares this model_type
+        // and loads as an affine-quantized checkpoint (#3438).
+        "raon1_nano" => Ok(ModelType::Raon1Nano),
         "kimi_vl" => Ok(ModelType::KimiVL),
         "kimi_k25" => Ok(ModelType::KimiK25),
         // LocateAnything: MoonViT tower + MLP connector + Qwen2 text decoder.
@@ -1183,6 +1189,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "qwen3_omni_moe" => Ok(ModelType::Qwen3OmniMoe),
         "paddleocr_vl" => Ok(ModelType::PaddleOcrVL),
         "dots_ocr" => Ok(ModelType::DotsOcrVL),
+        "oxr" => Ok(ModelType::OxrVL),
         "falcon_ocr" => Ok(ModelType::FalconOcrVL),
         // IndicOCR ships as a two-stage repository (layout + Qwen3.5 OCR) whose
         // root config carries `stages`, and as a flat OCR-stage config with
@@ -1241,6 +1248,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "idefics2" => Ok(ModelType::Idefics2),
         "minicpmo" => Ok(ModelType::MiniCPMOVLM),
         "minicpmv4_6" => Ok(ModelType::MiniCPMV46VLM),
+        "minicpm_ocr" => Ok(ModelType::MiniCPMOcrVLM),
         "moondream3" => Ok(ModelType::Moondream3VLM),
         "moondream2" | "moondream1" => Ok(ModelType::Moondream2VLM),
         "granite_vision" => Ok(ModelType::GraniteVisionVLM),
@@ -1277,6 +1285,11 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "molmo_point" => Ok(ModelType::MolmoPointVLM),
         // Florence-2 (DaViT tower + BART encoder-decoder text stack).
         "florence2" => Ok(ModelType::Florence2VLM),
+        // 3.5 uses a causal visual prefix in both raw and converted checkpoints.
+        "nemotron_parse_v3_5" => Ok(ModelType::NemotronParseV35VLM),
+        "nemotron_parse" if super::nemotron_parse_v35::config::is_prefix_decoder(v) => {
+            Ok(ModelType::NemotronParseV35VLM)
+        }
         // Nemotron-Parse (C-RADIO ViT-H encoder + pre-norm mBART decoder).
         "nemotron_parse" => Ok(ModelType::NemotronParseVLM),
         // Speech-to-text (encoder-decoder ASR).

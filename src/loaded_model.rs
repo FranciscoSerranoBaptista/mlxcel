@@ -105,6 +105,7 @@ pub enum LoadedModel {
     PaddleOcrVL(vision::PaddleOcrVlModel),
     Step3p7VL(vision::Step3p7VlModel),
     DotsOcrVL(vision::DotsOcrVlModel),
+    OxrVL(vision::OxrVlModel),
     FalconOcrVL(vision::FalconOcrVlModel),
     JinaVLM(vision::JinaVlmModel),
     Glm4v(vision::Glm4vModel),
@@ -120,6 +121,8 @@ pub enum LoadedModel {
     LlmJpVL(vision::LlmJpVlModel),
     /// GOT-OCR 2.0 (`GOT`): SAM ViT-B tower + linear projector + Qwen2-0.5B.
     GotOcrVLM(vision::GotOcrVlModel),
+    /// Nemotron 3.5 Parse (C-RADIOv4 visual prefix and causal GQA decoder).
+    NemotronParseV35VLM(vision::NemotronParseV35VlModel),
     /// Mage-VL (`mage_vl`): Mage-ViT tower + 2x2 patch merger + Qwen3 decoder.
     MageVLM(vision::MageVlModel),
     KimiVL(vision::KimiVLModel),
@@ -214,6 +217,7 @@ pub enum LoadedModel {
     OpenElm(models::OpenElmModel),
     Gpt2(models::Gpt2Model),
     GptBigCode(models::GptBigCodeModel),
+    GptJ(models::GptJModel),
     GptNeoX(models::GptNeoxModel),
     NanoChat(models::NanoChatModel),
     Talkie(models::TalkieModel),
@@ -227,6 +231,7 @@ pub enum LoadedModel {
     // Two cache sets per layer (dense pass 1 + rotating pass 2), owned by
     // the wrapper's per-sequence model-owned state.
     IQuestLoopCoder(models::IQuestLoopCoderWrapper),
+    Flint(models::LagunaWrapper),
     Laguna(models::LagunaWrapper),
     // Sliding/global caches owned per sequence by the wrapper.
     Limite(models::LimiteWrapper),
@@ -243,6 +248,7 @@ pub enum LoadedModel {
     Jamba(models::JambaModel),
     FalconH1(models::FalconH1Model),
     Lfm2(models::Lfm2Model),
+    Lfm3(models::Lfm3Model),
     Lfm2Moe(models::Lfm2Model),
     Inkling(models::InklingModel),
     Plamo2(models::Plamo2Model),
@@ -257,6 +263,9 @@ pub enum LoadedModel {
     KimiLinear(models::KimiLinearModel),
     KimiK3(models::KimiK3Model),
     Raon1Mini(models::Raon1MiniModel),
+    /// Raon-1 nano runs on the Raon-1 mini model with its config's nano
+    /// parts (dense SiLU MLP, per-layer embeddings, tied head; #3438).
+    Raon1Nano(models::Raon1MiniModel),
     /// Kimi K3 with its MoonViT3D tower (#1342).
     KimiK3VLM(vision::KimiK3VLModel),
     LongcatFlash(models::LongcatFlashNgramModel),
@@ -327,6 +336,7 @@ macro_rules! delegate_language_model {
             LoadedModel::PaddleOcrVL(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Step3p7VL(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::DotsOcrVL(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::OxrVL(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::FalconOcrVL(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::JinaVLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Glm4v(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -337,6 +347,7 @@ macro_rules! delegate_language_model {
             LoadedModel::InternVLChatVLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::LlmJpVL(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::GotOcrVLM(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::NemotronParseV35VLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MageVLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::KimiVL(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::LocateAnythingVLM(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -416,6 +427,7 @@ macro_rules! delegate_language_model {
             LoadedModel::OpenElm(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gpt2(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::GptBigCode(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::GptJ(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::GptNeoX(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::NanoChat(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Talkie(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -425,6 +437,7 @@ macro_rules! delegate_language_model {
             LoadedModel::TeleChat3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::StarCoder2(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Mellum(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Flint(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Laguna(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Limite(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MiniCPM(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -439,6 +452,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Jamba(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::FalconH1(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Lfm2(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Lfm3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Lfm2Moe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Inkling(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Plamo2(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -452,6 +466,7 @@ macro_rules! delegate_language_model {
             LoadedModel::KimiLinear(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::KimiK3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Raon1Mini(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Raon1Nano(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::KimiK3VLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::LongcatFlash(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::LongcatFlashNgram(inner) => LanguageModel::$method(inner, $($arg),*),

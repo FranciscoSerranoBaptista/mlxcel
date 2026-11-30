@@ -147,6 +147,7 @@ macro_rules! for_each_model_registration {
             CohereCompassVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Cohere Compass / North-Micro-Vision cannot be loaded with LoRA adapters yet") };
             PaddleOcrVL => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("PaddleOCR-VL cannot be loaded with LoRA adapters yet") };
             DotsOcrVL => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("dots.ocr cannot be loaded with LoRA adapters yet") };
+            OxrVL => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("OXR cannot be loaded with LoRA adapters yet") };
             FalconOcrVL => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Falcon-OCR cannot be loaded with LoRA adapters yet") };
             JinaVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Jina VLM cannot be loaded with LoRA adapters yet") };
             Glm4v => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("GLM-4V cannot be loaded with LoRA adapters yet") };
@@ -167,10 +168,12 @@ macro_rules! for_each_model_registration {
             Plamo2VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("PLaMo 2.1 VL does not support adapter loading; use load_model() instead") };
             MiniCPMOVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("MiniCPM-o VLM does not support adapter loading; use load_model() instead") };
             MiniCPMV46VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("MiniCPM-V 4.6 VLM does not support adapter loading; use load_model() instead") };
+            MiniCPMOcrVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("MiniCPM-OCR VLM does not support adapter loading; use load_model() instead") };
             Moondream3VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Moondream3 VLM does not support adapter loading; use load_model() instead") };
             Moondream2VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Moondream2 VLM does not support adapter loading; use load_model() instead") };
             Florence2VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Florence-2 does not support adapter loading; use load_model() instead") };
             NemotronParseVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Nemotron-Parse does not support adapter loading; use load_model() instead") };
+            NemotronParseV35VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Nemotron 3.5 Parse does not support adapter loading; use load_model() instead") };
             NemotronVoiceChat => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Nemotron VoiceChat does not support adapter loading; use load_model() instead") };
             GptOss => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::GptOssModel::load, args: models::gpt_oss::ModelArgs, weight_builder: models::GptOssModel::from_weights, wrap: |m| LoadedModel::GptOss(models::GptOssWrapper::new(m)) } };
             Qwen2Moe => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::Qwen2MoeModel::load, args: models::qwen2_moe::ModelArgs, weight_builder: models::Qwen2MoeModel::from_weights, wrap: LoadedModel::Qwen2Moe } };
@@ -245,6 +248,7 @@ macro_rules! for_each_model_registration {
             NanoChat => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::NanoChatModel::load, args: models::nanochat::ModelArgs, weight_builder: models::NanoChatModel::from_weights, wrap: LoadedModel::NanoChat } };
             Talkie => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::TalkieModel::load, args: models::talkie::ModelArgs, weight_builder: models::TalkieModel::from_weights, wrap: LoadedModel::Talkie } };
             Nanbeige => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::NanbeigeModel::load, args: models::nanbeige::ModelArgs, weight_builder: models::NanbeigeModel::from_weights, wrap: LoadedModel::Nanbeige } };
+            GptJ => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::GptJModel::load, args: models::gptj::GptJConfig, weight_builder: models::GptJModel::from_weights, wrap: LoadedModel::GptJ } };
             GptNeoX => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::GptNeoxModel::load, args: models::gpt_neox::ModelArgs, weight_builder: models::GptNeoxModel::from_weights, wrap: LoadedModel::GptNeoX } };
             Lille130m => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::Lille130mModel::load, args: models::lille_130m::ModelArgs, weight_builder: models::Lille130mModel::from_weights, wrap: LoadedModel::Lille130m } };
             Helium => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::HeliumModel::load, args: models::helium::ModelArgs, weight_builder: models::HeliumModel::from_weights, wrap: LoadedModel::Helium } };
@@ -252,6 +256,7 @@ macro_rules! for_each_model_registration {
             TeleChat3 => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::TeleChat3Model::load, args: models::telechat3::ModelArgs, weight_builder: models::TeleChat3Model::from_weights, wrap: LoadedModel::TeleChat3 } };
             StarCoder2 => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::StarCoder2Model::load, args: models::starcoder2::StarCoder2Config, weight_builder: models::StarCoder2Model::from_weights, wrap: LoadedModel::StarCoder2 } };
             Mellum => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::MellumModel::load, args: models::mellum::ModelArgs, weight_builder: models::MellumModel::from_weights, wrap: |m| LoadedModel::Mellum(models::MellumWrapper::new(m)) } };
+            Flint => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::flint::load, args: models::flint::ModelArgs, weight_builder: models::flint::from_weights, wrap: |m| LoadedModel::Flint(models::LagunaWrapper::new(m)) } };
             Laguna => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::LagunaModel::load, args: models::laguna::ModelArgs, weight_builder: models::LagunaModel::from_weights, wrap: |m| LoadedModel::Laguna(models::LagunaWrapper::new(m)) } };
             Limite => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::LimiteModel::load, args: models::limite::ModelArgs, weight_builder: models::LimiteModel::from_weights, wrap: |m| LoadedModel::Limite(models::LimiteWrapper::new(m)) } };
             MiniCPM => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::MiniCPMModel::load, args: models::minicpm::ModelArgs, weight_builder: models::MiniCPMModel::from_weights, wrap: LoadedModel::MiniCPM } };
@@ -267,6 +272,7 @@ macro_rules! for_each_model_registration {
             Jamba => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             FalconH1 => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             Lfm2 => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
+            Lfm3 => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             Lfm2Moe => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             Inkling => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             InklingVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Inkling VLM cannot be loaded with LoRA adapters yet") };
@@ -279,6 +285,7 @@ macro_rules! for_each_model_registration {
             KimiLinear => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             KimiK3 => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             Raon1Mini => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::Raon1MiniModel::load, args: models::raon1_mini::Raon1MiniConfig, weight_builder: models::Raon1MiniModel::from_checkpoint_weights, wrap: LoadedModel::Raon1Mini } };
+            Raon1Nano => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::Raon1MiniModel::load, args: models::raon1_mini::Raon1MiniConfig, weight_builder: models::Raon1MiniModel::from_checkpoint_weights, wrap: LoadedModel::Raon1Nano } };
             KimiK3VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Kimi K3 VLM does not support adapter loading; use load_model() instead") };
             LongcatFlash => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             LongcatFlashNgram => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };

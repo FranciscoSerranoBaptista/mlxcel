@@ -407,6 +407,13 @@ impl QuantizedEmbedding {
         // mis-loaded.
         let w_shape = ffi::array_shape(&weight);
         let s_shape = ffi::array_shape(&scales);
+        // Before reconciliation, which reads the last axis only: the lookup
+        // takes `scales` and `biases` rows by token id (bounded only by the
+        // weight's row count) and the tied head indexes `scales` by output row
+        // in qmv, so a short row axis on either plane reads past its buffer
+        // (issue #3568, the embedding half of #3457).
+        let b_shape = biases.as_ref().map(|b| ffi::array_shape(b));
+        check_scales_leading_axes(prefix, &w_shape, &s_shape, b_shape.as_deref())?;
         let layout = reconcile_quantization_layout_logged(
             &w_shape, &s_shape, group_size, bits, mode, prefix,
         )?;
@@ -681,6 +688,7 @@ impl UnifiedEmbedding {
 
 /// RMS Normalization layer
 pub struct RMSNorm {
+    keep_input_dtype: bool,
     pub weight: UniquePtr<MlxArray>,
     pub eps: f32,
 }
@@ -688,12 +696,29 @@ pub struct RMSNorm {
 impl RMSNorm {
     /// Create a new RMS norm layer
     pub fn new(weight: UniquePtr<MlxArray>, eps: f32) -> Self {
-        Self { weight, eps }
+        Self {
+            weight,
+            eps,
+            keep_input_dtype: false,
+        }
     }
 
-    /// Forward pass using fast RMS norm kernel
+    /// Keep the shifted scale in float32 while returning the activation dtype.
+    /// Used by: MiniCPM-OCR's Qwen3.5 decoder and Qwen3NextAttention Q/K norms.
+    pub fn preserve_input_dtype(&mut self) {
+        self.keep_input_dtype = true;
+    }
+
+    /// Forward pass using the fast RMS norm kernel. When
+    /// [`Self::preserve_input_dtype`] is set, the result is cast back to the
+    /// input dtype so a float32 scale does not promote the activations.
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        ffi::fast_rms_norm(x, &self.weight, self.eps)
+        let y = ffi::fast_rms_norm(x, &self.weight, self.eps);
+        if self.keep_input_dtype {
+            ffi::astype(&y, ffi::array_dtype(x))
+        } else {
+            y
+        }
     }
 }
 
@@ -1000,6 +1025,24 @@ fn dense_gemm(
 /// parallel block. Flip this constant only on a backend that measures a win.
 /// See `docs/benchmark_results/versions/v0.5.0.md#fused-norm-rope-m1ultra-2026-07-31` and
 /// `docs/benchmark_results/versions/v0.8.0.md#fused-add-rmsnorm-decode-m1ultra-2026-09-27`.
+///
+/// CUDA: stays default-OFF because GB10 measured no win, and the maintainer
+/// kept it opt-in (#3586). The kernel is byte-identical to the graph pair
+/// (#3510) and faster than its two kernels with CUDA graphs off (#3518), but
+/// end to end with graphs on, over six checkpoints that reach a fused caller
+/// (Gemma 1.1 2B 4-bit, Qwen2.5 7B 8-bit, Llama 3.1 8B 4-bit and bf16,
+/// Mistral Small 3.1 24B 4-bit, IQuest Loop Coder 40B 4-bit; CLI B=1 and
+/// server B=1 and B=4 at 128 and 2048 prompt tokens), greedy output was
+/// token-identical in all 36 cells and no metric gained consistently (one
+/// B=4 decode cell of IQuest was 0.94 % faster in five rounds).
+/// The decision rule failed on B=1 decode, where the fused path was 0.19 to
+/// 0.31 % slower in every round in 4 cells of Qwen2.5 7B and Llama 3.1 8B
+/// 4-bit (0.13 to 0.64 % in 10 cells of the first five rounds), and on MLX
+/// peak memory, 2.8 to 58 MiB (0.02 to 0.63 %) higher in 19 cells of five
+/// models. TTFT and prefill showed no regression. Why B=1 decode is slower is
+/// open; the per-call 1-element `n_rows` input #3518 added is one unverified
+/// hypothesis. The evidence is from sm_121 only. See
+/// `docs/benchmark_results/cuda-fused-norm-default-gb10-2026-11-30/README.md`.
 ///
 /// ROCm: default-ON (#2145). The HIP port (#2063, PR #2107) is byte-identical
 /// to the ROCm graph it replaces (every on/off logit-trace pair identical), and
@@ -1850,7 +1893,7 @@ pub struct ReconciledQuant {
 ///          reconciler; every family-local MoE expert loader through
 ///          `crate::models::switch_layers::validate_expert_quantization_params`
 ///          (issue #958); plus family-level early diagnostics and config
-///          validators, BailingMoe, GptNeoX, Helium and GptOss among them.
+///          validators, Flint, BailingMoe, GptNeoX, Helium and GptOss among them.
 ///          The files that call it directly are too many to enumerate by name
 ///          without going stale. Regenerate the exact list with
 ///          `grep -rln '\bvalidate_quantization_params(' src --include='*.rs'
@@ -2651,7 +2694,10 @@ pub struct QuantizedTensorShapes<'a> {
 /// `{label}.weight` and `{label}.biases` as the checkpoint spells them.
 ///
 /// Used by: [`validate_quantized_packing`],
-///          [`UnifiedLinear::from_weights_with_mode`], SwitchLayers
+///          [`UnifiedLinear::from_weights_with_mode`],
+///          [`QuantizedEmbedding::from_weights_with_mode`] (and so
+///          `QuantizedEmbedding::from_weights` and
+///          `UnifiedEmbedding::from_weights`), SwitchLayers
 ///          (`SwitchLinear::from_stacked_parts`), Raon1MiniQuant
 ///          (`check_scales_match_weight`) and Lille130mShapes
 ///          (`check_packing`, which also covers the quantized embedding)
@@ -2975,8 +3021,9 @@ impl UnifiedLinear {
     /// loaded with; a dense one by its last axis. `label` is the tensor
     /// prefix, and the error names `{label}.weight` and both widths.
     ///
-    /// Used by: Raon1Mini (every RDA, MLA, MLP, shared expert and `lm_head`
-    ///          projection)
+    /// Used by: Flint, Raon1Mini (every RDA, MLA, MLP, shared expert and
+    ///          `lm_head` projection), Raon1Nano (the same RDA and MLA
+    ///          projections, its SiLU MLP and per-layer embedding projections)
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {
             Self::Quantized { weight, .. } => {

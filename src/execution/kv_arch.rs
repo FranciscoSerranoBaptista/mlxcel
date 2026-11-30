@@ -730,6 +730,28 @@ fn classify(
     // every remaining class. Bail to "unavailable" if they cannot be parsed.
     let dims = attn_dims(text)?;
 
+    // LFM3 interleaves two attention cache lifetimes with a fixed conv tail.
+    if mt == "lfm3" {
+        let schedule = text.get("layer_types")?.as_array()?;
+        let window = get_u64(text, &["sliding_window"]).unwrap_or(256);
+        let groups = [
+            ("full_attention", None),
+            ("sliding_attention", Some(window)),
+        ]
+        .into_iter()
+        .filter_map(|(kind, window)| {
+            let layers = schedule.iter().filter(|t| t.as_str() == Some(kind)).count() as u64;
+            (layers > 0).then(|| KvGroup {
+                layers,
+                window,
+                elems_per_token: standard_elems(&dims),
+                fixed_bytes_per_token: None,
+            })
+        })
+        .collect();
+        return Some((groups, KvArchKind::Hybrid));
+    }
+
     // 3. Hybrid attention + recurrent/SSM — only attention layers hold KV.
     let n_attn = match &nemotron_h_codes {
         Some(codes) => Some(codes.iter().filter(|code| **code == "*").count() as u64),
@@ -751,7 +773,9 @@ fn classify(
 
     // 4. Sliding-window attention (Gemma family). The flat formula overcounts
     //    because windowed layers cap their KV at `sliding_window`.
-    if let Some(window) = get_u64(text, &["sliding_window"]).filter(|w| *w > 0) {
+    if let Some(window) = get_u64(text, &["sliding_window"]).filter(|w| *w > 0)
+        && !(mt == "flint" && text["use_sliding_window"] == false)
+    {
         let elems = standard_elems(&dims);
         // 4a. Per-layer `layer_types` array (Gemma 3n / 4): each entry is
         //     "full_attention" (global) or "sliding_attention" (windowed).
@@ -1288,6 +1312,21 @@ mod tests {
         let elems = 2 * 64; // 1 kv_head × 64 head_dim
         let expected = elems * 4096 * FP16 + 3 * elems * 512 * FP16;
         assert_eq!(e.total_bytes, expected);
+    }
+
+    #[test]
+    fn flint_can_disable_its_declared_window() {
+        let mut cfg = json!({"model_type":"flint","num_hidden_layers":2,"num_attention_heads":2,
+            "num_key_value_heads":1,"head_dim":64,"sliding_window":4,
+            "layer_types":["sliding_attention","full_attention"]});
+        let mixed = est(&cfg, 4096);
+        cfg["use_sliding_window"] = json!(false);
+        let all_full = est(&cfg, 4096);
+        assert_eq!(all_full.kind, KvArchKind::Standard);
+        assert_eq!(
+            all_full.marginal_bytes_per_token,
+            2 * mixed.marginal_bytes_per_token
+        );
     }
 
     /// Gemma 4 31B's text config: 50 sliding layers at 16 x 256 and 10
@@ -1915,6 +1954,20 @@ mod tests {
         let b1 = estimate_kv_arch_from_config(&cfg, 4096, KVCacheMode::Fp16, 1).unwrap();
         let b4 = estimate_kv_arch_from_config(&cfg, 4096, KVCacheMode::Fp16, 4).unwrap();
         assert_eq!(b4.total_bytes, b1.total_bytes * 4);
+    }
+
+    #[test]
+    fn nemotron_parse_v35_sizes_both_decoder_layouts() {
+        for (family, key) in [
+            ("nemotron_parse", "decoder"),
+            ("nemotron_parse_v3_5", "text_config"),
+        ] {
+            let cfg = json!({"model_type":family,"architectures":["RadioMBartPrefixForCausalLM"],
+                 key:{"d_model":32,"decoder_layers":2,"decoder_attention_heads":4,"self_attention_kv_heads":2}});
+            let e = est(&cfg, 1024);
+            assert_eq!(e.kind, KvArchKind::Standard);
+            assert_eq!(e.total_bytes, 2 * 2 * 2 * 8 * 1024 * FP16);
+        }
     }
 
     #[test]

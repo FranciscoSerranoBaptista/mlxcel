@@ -38,7 +38,6 @@ use crate::multimodal::gemma3_vlm_prompt::{
 };
 use crate::multimodal::got_ocr_prompt::prepare_got_prompt_tokens;
 use crate::multimodal::llmjp_vl_prompt::{insert_llmjp_image_tokens, text_token_count};
-use crate::multimodal::minicpmv46_prompt::prepare_minicpmv46_prompt_tokens;
 use crate::multimodal::plamo2_vl_prompt::{Plamo2VlImageTokenIds, prepare_plamo2_vl_prompt_tokens};
 use crate::phi3v_prompt::prepare_phi3v_prompt_tokens;
 use crate::phi4_siglip_prompt::prepare_phi4_siglip_prompt_tokens;
@@ -178,6 +177,9 @@ pub fn resolve_inkling_audio_token_ids(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VlmPreparationSummary {
+    VisualPrefix {
+        prefix_len: usize,
+    },
     QwenVlm {
         image_blocks: usize,
         video_blocks: usize,
@@ -1337,6 +1339,7 @@ where
         )?;
     }
     if !should_prepare_vlm_embeddings(images.len(), model.is_vlm())? {
+        model.validate_image_placeholders(prompt, images.len())?;
         return Ok(None);
     }
 
@@ -1476,6 +1479,27 @@ where
                 preparation,
             }))
         }
+        VlmRuntimeRef::Oxr(model) => {
+            let grids = images
+                .iter()
+                .map(|image| model.processor.grid(image.height(), image.width()))
+                .collect::<Result<Vec<_>>>()?;
+            let total_image_tokens = i32::try_from(grids.iter().map(|g| g.atoms()).sum::<usize>())?;
+            let expanded = crate::vision::oxr_vl::expand_prompt(prompt, &grids)?;
+            *prompt_tokens = encode(&expanded, false);
+            let embeddings = model.embeddings(prompt_tokens, images, &grids)?;
+            // OXR has the same variable-length start/pad/end image blocks as
+            // Qwen-VL, so its preparation reports the same block and token counts.
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(VlmPreparationSummary::QwenVlm {
+                    image_blocks: grids.len(),
+                    video_blocks: 0,
+                    total_image_tokens,
+                    total_video_tokens: 0,
+                }),
+            }))
+        }
         VlmRuntimeRef::DotsOcr(dots) => {
             let (pixel_values, grid_thw) = dots.processor.preprocess_with_grid(images);
             let preparation = insert_qwen_vl_image_tokens(
@@ -1590,19 +1614,8 @@ where
         // `minicpmv46_prompt`), and it runs a Qwen3.5 text backbone with the
         // VitMerger+Merger vision pipeline instead of the resampler.
         VlmRuntimeRef::MiniCPMV46(minicpmv46) => {
-            let processed_images = minicpmv46.processor.preprocess(images);
-            let image_feature_sizes: Vec<usize> = processed_images
-                .iter()
-                .map(|processed| {
-                    minicpmv46
-                        .image_feature_size_for_processed(processed)
-                        .map_err(|err| anyhow::anyhow!("{}", err))
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            let prepared =
-                prepare_minicpmv46_prompt_tokens(prompt, &image_feature_sizes, &mut encode)
-                    .map_err(|err| anyhow::anyhow!("{}", err))?;
+            let (processed_images, prepared) =
+                minicpmv46.prepare_images(images, prompt, &mut encode)?;
             *prompt_tokens = prepared.tokens;
 
             let input_ids_arr = prompt_ids_array(prompt_tokens);
@@ -1610,7 +1623,7 @@ where
                 &input_ids_arr,
                 &processed_images,
                 &prepared.image_bounds,
-            );
+            )?;
 
             Ok(Some(PreparedVlmEmbeddings {
                 embeddings,
@@ -2183,6 +2196,25 @@ where
                     total_image_tokens: stats.total_image_tokens,
                     total_tokens: prompt_tokens.len(),
                     pre_templated: stats.pre_templated,
+                }),
+            }))
+        }
+        VlmRuntimeRef::NemotronParseV35(model) => {
+            let [page] = images else {
+                anyhow::bail!("Nemotron 3.5 Parse requires one page image")
+            };
+            let control = if prompt.is_empty() {
+                "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>"
+            } else {
+                prompt
+            };
+            *prompt_tokens = encode(control, false);
+            let text_len = prompt_tokens.len();
+            let embeddings = model.prepare(prompt_tokens, page)?;
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(VlmPreparationSummary::VisualPrefix {
+                    prefix_len: prompt_tokens.len() - text_len,
                 }),
             }))
         }
