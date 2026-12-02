@@ -811,3 +811,11 @@ The LFM3 text backbone in src/models/lfm3.rs derives from mlx-vlm
 module, adapted from the LFM3 checkpoint reference implementation,
 Copyright 2026 The HuggingFace Team, licensed under the Apache License,
 Version 2.0 (mlx_vlm/models/lfm3/LICENSE).
+
+Granite for Docling
+------------------
+
+The Granite for Docling vision tower, connector, page processor and
+DeepStack integration derive from mlx-vlm (https://github.com/Blaizzy/mlx-vlm,
+MIT license, mlx_vlm/models/granite_docling) and the Hugging Face
+Transformers Granite Docling processor (Apache License, Version 2.0).
