@@ -544,6 +544,15 @@ struct ServerArgs {
     )]
     decode_timeout: u64,
 
+    /// Seconds without scheduler progress before /health returns 503 (0 disables)
+    #[arg(
+        long,
+        env = "MLXCEL_STALL_TIMEOUT",
+        default_value_t = 0,
+        value_name = "SECONDS"
+    )]
+    stall_timeout: u64,
+
     /// Seconds live connections get to finish after SIGTERM or SIGINT (#3483)
     ///
     /// On the first signal the server stops accepting, lets in-flight
@@ -699,8 +708,9 @@ struct ServerArgs {
     /// Accepts the llama-server-style `--model-draft` spelling (primary) and
     /// the mlx-lm-style `--draft-model` spelling (alias, matches `mlxcel
     /// serve`) so commands copied between the two binaries work unchanged.
-    /// A target checkpoint that keeps its own MTP head (Inkling, or a
-    /// Qwen3.8-Flash-Next `qwen4_exp` conversion with `mtp.*` tensors) is
+    /// A target checkpoint that keeps its own MTP head (Inkling, a
+    /// Qwen3.8-Flash-Next `qwen4_exp` conversion with `mtp.*` tensors, or a
+    /// dense Qwen 3.5 / 3.6 / 3.8 base checkpoint, issue #2400) is
     /// passed again here, as the same directory as `--model`.
     ///
     /// Whether the singleton (B=1) speculative burst runs is decided by an
@@ -923,6 +933,24 @@ struct ServerArgs {
     #[arg(long = "prefill-grant-interval", value_name = "N")]
     prefill_grant_interval: Option<usize>,
 
+    /// Per-step token budget (#3670), vLLM's `max_num_batched_tokens`.
+    ///
+    /// When set, every scheduler step decodes each running sequence one token
+    /// and spends the rest of the N tokens on prefill in the same step: first
+    /// the parked chunked prompt, then queued prompts in arrival order, up to
+    /// `--max-batch-prefill` prompts and at most `--prefill-chunk-size` tokens
+    /// per prompt. Admission no longer waits for a parked prefill, and
+    /// `--prefill-grant-interval` is ignored. Unset (the default on every
+    /// backend) keeps the decode/prefill tick alternation. Not applied with
+    /// `--parallel 1`, speculative decoding, or the request-memory admission
+    /// policy. Env: `MLXCEL_MAX_NUM_BATCHED_TOKENS` (the flag wins).
+    #[arg(
+        long = "max-num-batched-tokens",
+        env = "MLXCEL_MAX_NUM_BATCHED_TOKENS",
+        value_name = "N"
+    )]
+    max_num_batched_tokens: Option<usize>,
+
     /// Prefill batch size [llama-server alias for --prefill-chunk-size]
     #[arg(
         short = 'b',
@@ -971,6 +999,10 @@ struct ServerArgs {
     /// default: the checkpoint's generation_config, typically 48)
     #[arg(long = "max-denoising-steps", value_name = "N")]
     max_denoising_steps: Option<usize>,
+
+    /// Emit a diffusion progress update every N denoising steps.
+    #[arg(long, value_name = "N", default_value = "1")]
+    diffusing_interval: std::num::NonZeroUsize,
 
     /// Per-step acceptance sampler for diffusion models (diffusion models only)
     #[arg(
@@ -1081,6 +1113,23 @@ struct ServerArgs {
         value_parser = mlxcel::server::parse_kv_admission_watermark
     )]
     kv_admission_watermark: Option<f64>,
+
+    /// Share of device memory the CUDA server plans for at startup (issue
+    /// #3664), in `(0, 1]`, named after vLLM's option. After the weights
+    /// load, the server profiles one prefill and sizes the paged KV pool from
+    /// `utilization * total - (weights + activation peak + cache limit)`,
+    /// bounded by free memory, and refuses to start when `--parallel`
+    /// sequences at the per-slot context do not fit. Read only with
+    /// `--kv-cache-budget auto`; an explicit budget wins. CUDA only: Metal and
+    /// ROCm ignore it. Defaults to 0.90. Also reads
+    /// `MLXCEL_GPU_MEMORY_UTILIZATION`.
+    #[arg(
+        long = "gpu-memory-utilization",
+        env = "MLXCEL_GPU_MEMORY_UTILIZATION",
+        value_name = "FRACTION",
+        value_parser = mlxcel::server::memory_plan::parse_gpu_memory_utilization
+    )]
+    gpu_memory_utilization: Option<f64>,
 
     /// Maximum number of responses persisted by the OpenAI
     /// `/v1/responses` store (in-memory). `0` disables persistence
@@ -1648,7 +1697,8 @@ struct ServerArgs {
     ///
     /// Current multi-rank runtime support is limited to dense Llama, Qwen2/2.5,
     /// Qwen3, Qwen3.5 text, Gemma 3 text, Gemma 4 text, ERNIE 4.5, and
-    /// Hunyuan v1 Dense models.
+    /// Hunyuan v1 Dense models, plus Qwen3 MoE (experts sharded within each
+    /// expert whatever `--tp-moe-mode` says).
     #[arg(long = "tp-size", default_value_t = 1, value_name = "N")]
     tp_size: usize,
 
@@ -2982,6 +3032,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         timeout_was_set: long_cli_flag_was_set("timeout")
             || std::env::var_os("LLAMA_ARG_TIMEOUT").is_some(),
         decode_timeout: args.decode_timeout,
+        stall_timeout: args.stall_timeout,
         shutdown_timeout: args.shutdown_timeout,
         sleep_idle_seconds: args.sleep_idle_seconds,
         decode_timeout_was_set: long_cli_flag_was_set("decode-timeout")
@@ -3024,6 +3075,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         decision_model_path,
         prefill_chunk_size: args.prefill_chunk_size,
         prefill_grant_interval: args.prefill_grant_interval,
+        max_num_batched_tokens: args.max_num_batched_tokens,
         batch_size: args.batch_size,
         ubatch_size: args.ubatch_size,
         enable_preemption: args.enable_preemption,
@@ -3187,6 +3239,8 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         kv_cache_budget: args.kv_cache_budget,
         // paged KV admission watermark (#2088).
         kv_admission_watermark: args.kv_admission_watermark,
+        // CUDA startup memory plan utilization (#3664).
+        gpu_memory_utilization: args.gpu_memory_utilization,
         // experimental VLM prompt-prefix cache toggle (#124 step c).
         enable_vlm_prefix_cache: args.enable_vlm_prefix_cache,
         // CORS allow-list origins (#244); validated in into_startup_config.
@@ -3210,6 +3264,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         // serve-level block-diffusion knobs (#217 phase 3); diffusion models
         // only.
         max_denoising_steps: args.max_denoising_steps,
+        diffusing_interval: args.diffusing_interval.get(),
         diffusion_sampler: args.diffusion_sampler.clone(),
         diffusion_threshold: args.diffusion_threshold,
         rope: args.rope.clone(),
@@ -3396,6 +3451,17 @@ mod tests {
             "test argv should exercise legacy server-start mode"
         );
         cli.server
+    }
+
+    #[test]
+    fn diffusing_interval_requires_a_positive_step_count() {
+        let _lock = cli_env_lock();
+        let defaults = parse_server_args(&["mlxcel-server"]);
+        assert_eq!(defaults.diffusing_interval.get(), 1);
+        let args = parse_server_args(&["mlxcel-server", "--diffusing-interval", "3"]);
+        assert_eq!(args.diffusing_interval.get(), 3);
+        let err = try_parse_cli(["mlxcel-server", "--diffusing-interval", "0"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]

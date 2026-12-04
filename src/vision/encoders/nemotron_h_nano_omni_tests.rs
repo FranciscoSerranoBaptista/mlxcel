@@ -27,6 +27,8 @@
 use super::*;
 use mlxcel_core::weights::WeightMap;
 
+use crate::models::embedding_test_support::mlx_test_guard;
+
 const PATCH_SIZE: usize = 16;
 const EMBED_DIM: usize = 32;
 const NUM_HEADS: usize = 4;
@@ -45,6 +47,7 @@ pub(crate) fn small_config() -> NemotronHNanoOmniVisionConfig {
         patch_size: PATCH_SIZE,
         max_resolution: MAX_RES,
         video_temporal_patch_size: 2,
+        layer_norm_eps: 1e-6,
     }
 }
 
@@ -176,6 +179,7 @@ fn config_derives_skip_and_cls_counts() {
 
 #[test]
 fn vision_tower_loads_synthetic_weights_and_produces_radio_output() {
+    let _guard = mlx_test_guard();
     let config = small_config();
     let weights = build_synthetic_weights("vision_model.radio_model", &config);
     let model = NemotronHNanoOmniVisionModel::from_weights(
@@ -206,6 +210,7 @@ fn vision_tower_loads_synthetic_weights_and_produces_radio_output() {
 
 #[test]
 fn vision_tower_features_count_matches_patch_grid() {
+    let _guard = mlx_test_guard();
     let config = small_config();
     let weights = build_synthetic_weights("vision_model.radio_model", &config);
     let model = NemotronHNanoOmniVisionModel::from_weights(
@@ -231,6 +236,7 @@ fn vision_tower_features_count_matches_patch_grid() {
 
 #[test]
 fn missing_weight_is_a_loader_error_not_a_panic() {
+    let _guard = mlx_test_guard();
     let config = small_config();
     let mut weights = build_synthetic_weights("vision_model.radio_model", &config);
     weights.remove("vision_model.radio_model.model.patch_generator.embedder.weight");
@@ -242,4 +248,58 @@ fn missing_weight_is_a_loader_error_not_a_panic() {
         4,
     );
     assert!(result.is_err());
+}
+
+const POS_EMBED_KEY: &str = "vision_model.radio_model.model.patch_generator.pos_embed";
+
+fn generator_with_pos_embed(
+    pos_embed: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+) -> ViTPatchGenerator {
+    let config = small_config();
+    let mut weights = build_synthetic_weights("vision_model.radio_model", &config);
+    weights.insert(POS_EMBED_KEY.to_string(), pos_embed);
+    ViTPatchGenerator::from_weights(
+        &weights,
+        "vision_model.radio_model.model.patch_generator",
+        &config,
+        64,
+        4,
+    )
+    .expect("patch generator must load")
+}
+
+fn raw_bytes(arr: &mlxcel_core::MlxArray) -> Vec<u8> {
+    mlxcel_core::eval(arr);
+    mlxcel_core::array_to_raw_bytes(arr)
+}
+
+/// Upstream casts `pos_embed` to float32 before resampling it and back to the
+/// activation dtype after. A bf16 table must therefore resample through the
+/// same float32 arithmetic as the same table stored as float32, so the two
+/// results match bit-for-bit once the float32 arm is cast back to bf16.
+#[test]
+fn pos_embed_resample_runs_in_f32() {
+    let _guard = mlx_test_guard();
+    let config = small_config();
+    let mut probe = build_synthetic_weights("vision_model.radio_model", &config);
+    let f32_table = probe.remove(POS_EMBED_KEY).expect("synthetic pos_embed");
+    let bf16_table = mlxcel_core::astype(&f32_table, mlxcel_core::dtype::BFLOAT16);
+    // The float32 arm starts from the bf16 values (cast back up), so both arms
+    // resample identical inputs and only the storage dtype differs.
+    let f32_round_trip = mlxcel_core::astype(&bf16_table, mlxcel_core::dtype::FLOAT32);
+
+    let bf16_gen = generator_with_pos_embed(bf16_table);
+    let f32_gen = generator_with_pos_embed(f32_round_trip);
+
+    // 8x8 differs from the stored 4x4 grid, so both arms take the resample path.
+    let bf16_out = bf16_gen.get_pos_embeddings(1, 8, 8);
+    let f32_out = f32_gen.get_pos_embeddings(1, 8, 8);
+    assert_eq!(
+        mlxcel_core::array_dtype(&bf16_out),
+        mlxcel_core::dtype::BFLOAT16,
+        "resampled table must keep the activation (bf16) dtype"
+    );
+
+    let expected = mlxcel_core::astype(&f32_out, mlxcel_core::dtype::BFLOAT16);
+    assert_eq!(raw_bytes(&bf16_out), raw_bytes(&expected));
 }

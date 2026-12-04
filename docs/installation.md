@@ -29,7 +29,7 @@ opt-in seams, diagnostics harnesses, or test scaffolding.
 | Feature | Default | Effect |
 |---------|---------|--------|
 | `surgery` | **on** | Axis A weight-load surgery. Exposes `--surgery <config.yaml>` and `MLXCEL_SURGERY` for `scale` / `add` / `prune` / `replace` / `interpolate` weight-space edits at load time, and pulls in the `mlxcel-surgery` crate. When no surgery config is supplied the load path is byte-for-byte identical to a build without the feature. |
-| `webui` | **on** | Bundled offline browser shell for the administrative WebUI (issue #1836). Embeds the committed `src/webui/assets/` bundle through `rust-embed` and `mime_guess`, so the binaries serve it with no Node step; see [WebUI bundling](webui/bundling.md). `--no-default-features` drops the assets and the embedding dependencies. |
+| `webui` | **on** | Bundled offline browser shell for the administrative WebUI (issue #1836). Embeds the `src/webui/assets/` bundle that `make webui` generates (a placeholder page when it was not built; release binaries always carry the real bundle) through `rust-embed` and `mime_guess`, so the binaries serve it with no Node step at run time; see [WebUI bundling](webui/bundling.md). `--no-default-features` drops the assets and the embedding dependencies. |
 | `metal` | off | Apple Silicon Metal GPU backend (delegates to `mlxcel-core/metal`). Standard on macOS. |
 | `accelerate` | off | Apple Accelerate CPU BLAS backend (delegates to `mlxcel-core/accelerate`). Standard on macOS. |
 | `cuda` | off | NVIDIA CUDA GPU backend (delegates to `mlxcel-core/cuda`). Required on NVIDIA hosts; a plain build is CPU-only (see the footgun note below). |
@@ -766,7 +766,7 @@ reports a path it cannot open, enable Win32 long paths or set a short
 | Router-mode model downloads and cache removal (WebUI model library) | Refused: they depend on directory-fd-anchored filesystem operations, which have no Windows implementation. |
 | CPU device (`MLXCEL_DEVICE=cpu`, or a build without `cuda`) | Builds and loads, but quantized matmul runs MLX's scalar CPU loops: on the validated host a 24-token `generate` with gemma-4-e4b-it-qat-4bit had not finished after 30 minutes. |
 | CUDA runtime directory and bundle | Validated on an RTX Spark N1X (`aarch64-pc-windows-msvc`, driver 617.74, CUDA 13.4, cuDNN 9.27) with the toolkit renamed and `CUDA_PATH` unset: `mlxcel generate` from a cold JIT cache and a `mlxcel-server` chat request ran from the bundle folder and through `MLXCEL_CUDA_RUNTIME_DIR`, every CUDA, cuDNN and NVRTC DLL that loaded came from the bundle, and a removed required DLL stopped the run with its expected path. Not run: x64 GPU hosts, a machine with only the display driver, and cuFFT or cuSOLVER calls. |
-| Prebuilt release archives | None yet. |
+| Prebuilt release archives | None published yet. `release.yml` builds them on hosted runners when dispatched with `windows: true` (or `targets: windows`): CUDA for x64 (`80;86;89;90a;100;120`) and arm64 (`121`), binaries and OpenBLAS only with no NVIDIA DLLs, and ROCm for x64 (binaries plus the seven-target runtime bundle). A release event does not build them until they are validated on hardware. |
 | CI | Compile-only, no GPU. The hosted `Windows build (compile-only)` job in `ci.yml` runs on `windows-latest` when the Windows build scripts, `build_support/`, the overlays' runtime-directory sources, the bundle packagers or the MLX pin change (or the PR carries `ci:full`, a label the repository does not define yet): the `mlxcel-mlx-pin` unit tests, the `tests/` Python suites, and `cargo check -p mlxcel-core --features rocm` against the ROCm 10.1.0 `gfx1151` TheRock SDK, which builds MLX and its HIP kernels. No CI job builds the `cuda` feature on Windows. The host tests of both overlays' runtime-directory choice run on Linux in `overlay-host-tests`. |
 
 ## Windows with AMD ROCm
@@ -1051,12 +1051,6 @@ set MLX_ROCM_ARCHITECTURES=gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx12
 cargo build --release --features rocm -j 8
 ```
 
-On a host with about 32 GB of RAM, link with lower parallelism: the
-seven-target binaries are large enough that linking `mlxcel` and
-`mlxcel-server` side by side at `-j 8` failed with `link.exe` `0xC0000142`
-when memory ran short. Rerunning the same command with `-j 2` after the HIP
-objects are compiled completes the link.
-
 That is RDNA3 (`gfx1100`, `gfx1101`, `gfx1102`), RDNA3.5 (`gfx1150`,
 `gfx1151`) and RDNA4 (`gfx1200`, `gfx1201`). The binaries print the list once,
 after the bound-device line, as
@@ -1064,18 +1058,27 @@ after the bound-device line, as
 and `mlxcel generate` also prints `HIP architecture <gfx>; compiled for [...]`.
 Only `gfx1151` has been run (the seven-target binaries generate on it); the
 other six targets were compiled with the ROCm 10.1.0 `gfx1151` tarball's
-`hipcc` but not run on hardware. Device code grows with the list. Measured on
-the 32 GB validation host with ROCm 10.1.0:
+`hipcc` but not run on hardware.
+
+The device code is stored compressed (`--offload-compress`, which the ROCm
+backend always passes to `hipcc`), and the HIP runtime decompresses a code
+object when it loads the module. The seven targets' code objects are nearly
+identical, so each target past the first adds little. Measured on the 32 GB
+validation host with ROCm 10.1.0:
 
 | | seven targets | `gfx1151` alone |
 |---|---|---|
-| `mlxcel.exe` | 745,592,320 bytes (711.1 MiB) | 193,465,856 bytes (184.5 MiB) |
-| `mlxcel-server.exe` | 735,546,880 bytes (701.5 MiB) | 183,420,416 bytes (174.9 MiB) |
-| HIP kernel archive `mlx_rocm_kernels.lib` | 716.6 MiB | 190.1 MiB |
-| HIP kernel step, CMake configure to archive (`-j 8`, `CMAKE_BUILD_PARALLEL_LEVEL=8`) | 5 min 8 s (cold tree) | 3 min 6 s |
+| `mlxcel.exe` | 127,189,504 bytes (121.3 MiB) | 121,349,120 bytes (115.7 MiB) |
+| `mlxcel-server.exe` | 116,089,344 bytes (110.7 MiB) | 110,248,960 bytes (105.1 MiB) |
+| HIP kernel archive `mlx_rocm_kernels.lib` | 113.0 MiB | 107.4 MiB |
 
-The final link of both seven-target binaries, run with `-j 2` once every HIP
-object was compiled, took 7 min 1 s.
+Without compression the `gfx1151` `mlxcel.exe` of the same commit is
+208,365,568 bytes, and the seven-target one measured 745,592,320 bytes at an
+earlier commit; linking both seven-target binaries at `-j 8` then ran out of
+memory on this host (`link.exe` `0xC0000142`), which the compressed build no
+longer does. On `gfx1151` decode speed is unchanged (Qwen3-0.6B-4bit and
+Qwen3-1.7B-bf16, greedy, identical output), and a `mlxcel generate` run takes
+about 0.3 s longer for the decompression.
 
 The per-family TheRock tarball compiles for every target (its compiler and
 device libraries cover them all), but it carries rocBLAS and hipBLASLt kernel
@@ -1479,10 +1482,20 @@ assertions against a bundled binary when `MLXCEL_ROCM_SMOKE_BIN` names it; it
 then skips the build and leaves `LD_LIBRARY_PATH` as the caller set it. The
 release workflow publishes binaries only, not the bundle.
 
-The bundle covers the `rocm` build. A build with the IREE HIP backend
-(`IREE_ROCM_HOME`, `xla-iree`) finds `libamdhip64.so` in the bundle too, but
-IREE also opens `librccl.so`, which the bundle does not ship, so such a process
-takes RCCL and its dependencies from `/opt/rocm` when it exists.
+For a build with the IREE HIP backend (`IREE_ROCM_HOME`, `xla-iree`), pass
+`--with-rccl` to the packager. IREE opens `librccl.so` by name; this option
+adds RCCL, AMD SMI (including its private netlink libraries), rocm-core and
+RCCL kernel archives for the requested `--arch` targets. The default bundle
+and the sizes above exclude RCCL. For `gfx1151`, adding RCCL gives a 161 MiB
+archive (603 MiB extracted), up from 140 MiB (574 MiB extracted).
+AMD's Ubuntu 24.04 ROCm 10.1.0-3 packages
+provide RCCL archives for six of the seven release targets, but not `gfx1150`.
+Requesting that target with `--with-rccl` fails rather than producing a
+bundle with missing kernels. RCCL is held to the same one-installation rule as
+the other ROCm libraries: when IREE opens its HIP device, mlxcel checks the
+libraries loaded at that point again, and a `librccl.so` from `/opt/rocm`
+beside a bundled HIP runtime (a bundle built without `--with-rccl` on
+`LD_LIBRARY_PATH`) fails the device open with the list of directories.
 
 ### Current status
 

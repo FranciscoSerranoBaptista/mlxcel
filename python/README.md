@@ -11,7 +11,7 @@ pip install ./python          # from a repo checkout
 pip install "./python[dev]"     # with pytest, ruff, mypy for development
 ```
 
-Requires Python 3.11+. The client itself is pure Python (`openai>=1.40`, `httpx>=0.27`). Managed mode additionally needs the `mlxcel` binary on `PATH`, or pass `binary=` / set `MLXCEL_BIN`.
+Requires Python 3.11+. The client itself is pure Python (`openai>=1.40`, `httpx>=0.27`). Managed mode finds the `mlxcel` binary on `PATH`, from `binary=` / `MLXCEL_BIN`, or in the per-user cache; when none of those exist it downloads the pinned release on first use (`MLXCEL_NO_DOWNLOAD=1` disables that).
 
 ## Usage
 
@@ -55,6 +55,7 @@ Runnable scripts live in [`examples/`](examples/). Each expects the `mlxcel` bin
 
 - **Managed mode** (default when `model=` is given): the client spawns `mlxcel serve`, waits until `/health` returns ready, forwards server logs to the `mlxcel.server` Python logger, and stops the process on exit.
 - **Connect mode** (when `base_url=` or `socket=` is given without a model): no subprocess; the client just talks to the server.
+- To select a model on a multi-model server, pass `model_id="served-id"` to either client. This sets the model on inference requests and skips `/v1/models` discovery; unlike `model=`, it does not spawn a server.
 - Passing a model together with `base_url=` or `transport=` raises `MlxcelError`. `socket=` alongside a model is the bind path for the spawned server.
 
 On POSIX, managed mode defaults to a Unix domain socket for low-overhead local IPC. Keep socket paths short (`sun_path` is about 104 bytes on macOS, 108 on Linux); the default lives under `/tmp`. Pass `socket=` to override. Windows uses TCP.

@@ -204,6 +204,7 @@ impl ModelProvider {
             created_at: 0,
             loaded,
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable: Arc::new(AtomicBool::new(false)),
             batch_metrics,
             batch_observability,
@@ -248,6 +249,7 @@ impl ModelProvider {
             created_at: 0,
             loaded: Arc::new(AtomicBool::new(loaded)),
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable: Arc::new(AtomicBool::new(chat_unavailable)),
             batch_metrics,
             batch_observability: Arc::new(BatchObservability::new()),
@@ -287,6 +289,7 @@ impl ModelProvider {
             created_at: 0,
             loaded: Arc::new(AtomicBool::new(true)),
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable: Arc::new(AtomicBool::new(false)),
             batch_metrics: Arc::new(BatchMetrics::new()),
             batch_observability: Arc::new(BatchObservability::new()),
@@ -373,6 +376,7 @@ impl ModelProvider {
                         let mut tokens_emitted = 0usize;
                         let mut aborted = false;
                         let mut finish_reason = "stop";
+                        let mut stop_kind = crate::server::model_provider::StopKind::Eos;
                         let mut failure = None;
                         while let Ok(step) = step_rx.recv() {
                             if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -388,6 +392,18 @@ impl ModelProvider {
                                     let _ = response_tx
                                         .send(GenerateEvent::Token(token, TokenMeta::default()));
                                 }
+                                ScriptedStreamStep::Snapshot(preview) => {
+                                    let meta = TokenMeta {
+                                        diffusion_snapshot: true,
+                                        ..Default::default()
+                                    };
+                                    let _ = response_tx.send(GenerateEvent::Token(preview, meta));
+                                }
+                                ScriptedStreamStep::Commit(committed) => {
+                                    text = committed;
+                                    tokens_emitted = 1;
+                                    break;
+                                }
                                 ScriptedStreamStep::Fail(message) => {
                                     failure = Some(message);
                                     break;
@@ -395,6 +411,14 @@ impl ModelProvider {
                                 ScriptedStreamStep::Finish => break,
                                 ScriptedStreamStep::FinishLength => {
                                     finish_reason = "length";
+                                    break;
+                                }
+                                ScriptedStreamStep::FinishWith {
+                                    finish_reason: reason,
+                                    stop_kind: kind,
+                                } => {
+                                    finish_reason = reason;
+                                    stop_kind = kind;
                                     break;
                                 }
                             }
@@ -412,7 +436,7 @@ impl ModelProvider {
                             generation_only_ms: 1,
                             decode_window_tokens: Some(tokens_emitted.saturating_sub(1)),
                             finish_reason: finish_reason.to_string(),
-                            stop_kind: crate::server::model_provider::StopKind::Eos,
+                            stop_kind,
                             logprobs: None,
                             cached_tokens: 0,
                             // A canned id run so a route test can assert the
@@ -435,6 +459,7 @@ impl ModelProvider {
             created_at: 0,
             loaded,
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable: Arc::new(AtomicBool::new(false)),
             batch_metrics,
             batch_observability,
@@ -462,10 +487,20 @@ impl ModelProvider {
 pub(crate) enum ScriptedStreamStep {
     /// Emit one token to the live stream.
     Token(String),
+    /// Replace a preview without contributing any committed tokens.
+    Snapshot(String),
+    /// End a snapshot stream with committed text carried only by Done.
+    Commit(String),
     /// End the current request with a successful `Done`.
     Finish,
     /// End it as a generation that hit its output limit (`length`).
     FinishLength,
+    /// End it with an explicit finish reason and stop kind, as the scheduler
+    /// reports a matched stop string or an exhausted context window.
+    FinishWith {
+        finish_reason: &'static str,
+        stop_kind: crate::server::model_provider::StopKind,
+    },
     /// End it as a failed generation (`GenerateEvent::Error`), as a scheduler
     /// does alongside `FinishReason::Error` (#2877).
     Fail(String),
@@ -487,6 +522,18 @@ impl ScriptedStreamHandle {
             .send(ScriptedStreamStep::Token(token.to_string()));
     }
 
+    pub(crate) fn snapshot(&self, text: &str) {
+        let _ = self
+            .step_tx
+            .send(ScriptedStreamStep::Snapshot(text.to_owned()));
+    }
+
+    pub(crate) fn commit(&self, text: &str) {
+        let _ = self
+            .step_tx
+            .send(ScriptedStreamStep::Commit(text.to_owned()));
+    }
+
     pub(crate) fn finish(&self) {
         let _ = self.step_tx.send(ScriptedStreamStep::Finish);
     }
@@ -501,6 +548,18 @@ impl ScriptedStreamHandle {
     /// End the current request with `finish_reason: "length"`.
     pub(crate) fn finish_length(&self) {
         let _ = self.step_tx.send(ScriptedStreamStep::FinishLength);
+    }
+
+    /// End the current request with an explicit finish reason and stop kind.
+    pub(crate) fn finish_with(
+        &self,
+        finish_reason: &'static str,
+        stop_kind: crate::server::model_provider::StopKind,
+    ) {
+        let _ = self.step_tx.send(ScriptedStreamStep::FinishWith {
+            finish_reason,
+            stop_kind,
+        });
     }
 
     /// The cancellation token of the `index`-th dispatched generation.

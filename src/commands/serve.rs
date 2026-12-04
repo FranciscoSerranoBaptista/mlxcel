@@ -469,9 +469,11 @@ fn serve_preflight_kv_mode(
         args.batch_quant.kv_skip_last_layer,
     )
     .map_err(|e| anyhow::anyhow!("batch KV cache quant error: {e}"))?;
-    Ok(mlxcel::server::effective_serve_kv_cache_mode(
-        requested, batch, model_path,
-    ))
+    let swa_full = args.context_compat.swa_full.unwrap_or(false);
+    Ok(
+        mlxcel::server::effective_serve_kv_cache_mode(requested, batch, model_path)
+            .with_swa_full(swa_full),
+    )
 }
 
 fn serve_preflight_ctx_len(args: &crate::ServeArgs) -> u64 {
@@ -843,6 +845,7 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         timeout_was_set: long_cli_flag_was_set("timeout")
             || std::env::var_os("LLAMA_ARG_TIMEOUT").is_some(),
         decode_timeout: args.decode_timeout,
+        stall_timeout: args.stall_timeout,
         shutdown_timeout: args.shutdown_timeout,
         sleep_idle_seconds: args.sleep_idle_seconds,
         decode_timeout_was_set: long_cli_flag_was_set("decode-timeout")
@@ -885,6 +888,7 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         decision_model_path,
         prefill_chunk_size: args.prefill_chunk_size,
         prefill_grant_interval: args.prefill_grant_interval,
+        max_num_batched_tokens: args.max_num_batched_tokens,
         batch_size: args.batch_size,
         ubatch_size: args.ubatch_size,
         enable_preemption: args.enable_preemption,
@@ -1051,6 +1055,8 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         kv_cache_budget: args.kv_cache_budget,
         // paged KV admission watermark (#2088).
         kv_admission_watermark: args.kv_admission_watermark,
+        // CUDA startup memory plan utilization (#3664).
+        gpu_memory_utilization: args.gpu_memory_utilization,
         // experimental VLM prompt-prefix cache toggle (#124 step c).
         enable_vlm_prefix_cache: args.enable_vlm_prefix_cache,
         // CORS allow-list origins (#244); validated in into_startup_config.
@@ -1074,6 +1080,7 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         // serve-level block-diffusion knobs (#217 phase 3). Only diffusion
         // models read them; autoregressive models ignore them.
         max_denoising_steps: args.diffusion.max_denoising_steps,
+        diffusing_interval: args.diffusion.diffusing_interval.get(),
         diffusion_sampler: args.diffusion.diffusion_sampler,
         diffusion_threshold: args.diffusion.diffusion_threshold,
         rope: args.rope.clone(),

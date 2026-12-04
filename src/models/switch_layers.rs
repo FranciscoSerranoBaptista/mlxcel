@@ -1768,7 +1768,7 @@ impl SwitchGLU {
     /// `up_proj` take `hidden`, `down_proj` takes `intermediate`. `prefix` is
     /// the `switch_mlp` key the stacks were loaded from.
     ///
-    /// Used by: Flint, Raon1Mini (`RaonMoe::check_input_widths`)
+    /// Used by: Flint, GraniteMoe, Omoikane, Raon1Mini (`RaonMoe::check_input_widths`)
     pub fn check_input_widths(
         &self,
         prefix: &str,
@@ -1835,9 +1835,9 @@ impl SwitchGLU {
     /// MLX's default lhs is that same arange, so leaving it to MLX costs three
     /// small index nodes per projection on the prefill graph and nothing else.
     ///
-    /// Used by: AfMoE, BailingMoe, BailingMoeLinear, Cohere2Moe, Dbrx,
+    /// Used by: AfMoE, BailingMoe, BailingMoeLinear, BailingMoeV3, Cohere2Moe, Dbrx,
     ///          DeepSeekV2, DeepSeekV3, DeepSeekV32, Dots1, Ernie4_5MoeVL,
-    ///          GLM4Moe, GraniteMoeHybrid, Jamba, KimiK3, KimiLinear, Klear,
+    ///          GLM4Moe, GraniteMoe, GraniteMoeHybrid, Jamba, KimiK3, KimiLinear, Klear,
     ///          Kolibri1, Laguna, Lfm2, LongcatFlashNgram, Mellum, MiniMax, Mistral4,
     ///          Mixtral, OLMoE, PhiMoE, Qwen2Moe, Qwen3_5, Qwen3Moe,
     ///          Qwen3VLMoe, SolarOpen, Step3p5, and Inkling through
@@ -2155,7 +2155,7 @@ impl SwitchGLU {
     /// else, so Kimi K3's SiTU experts stay on the gather path). Gated by the
     /// caller (`MLXCEL_FUSED_MOE`).
     ///
-    /// Used by: AfMoE, BailingMoe, Cohere2Moe, Dbrx, Dots1, GraniteMoeHybrid,
+    /// Used by: AfMoE, BailingMoe, BailingMoeV3, Cohere2Moe, Dbrx, Dots1, GraniteMoeHybrid,
     ///          Inkling, Klear, Kolibri1, Laguna, Lfm2, Mellum, MiniMax, Mixtral,
     ///          OLMoE, PhiMoE, Qwen2Moe, Qwen3Moe, and Qwen3VLMoE
     pub fn forward_fused_kernel(
@@ -2508,8 +2508,8 @@ enum GroupMaskSkip {
     TopkGroupOutOfRange,
     /// The score row does not split into `n_group` equal groups.
     UnevenGroups,
-    /// A group holds fewer than two experts.
-    GroupTooSmall,
+    /// A group holds no experts.
+    EmptyGroup,
     /// The router scores are not a rank-2 `[tokens, n_experts]` array.
     BadScoreShape,
 }
@@ -2528,10 +2528,7 @@ impl GroupMaskSkip {
             Self::InvalidGroupCount => "n_group must be at least 1",
             Self::TopkGroupOutOfRange => "topk_group must be between 1 and n_group",
             Self::UnevenGroups => "num_experts is not divisible by n_group",
-            Self::GroupTooSmall => {
-                "every group must hold at least 2 experts, because a group is scored by the sum \
-                 of its top two"
-            }
+            Self::EmptyGroup => "every group must hold at least one expert",
             Self::BadScoreShape => "the router scores are not a rank-2 [tokens, num_experts] array",
         }
     }
@@ -2569,8 +2566,8 @@ fn group_mask_plan(shape: &[i32], n_group: i32, topk_group: i32) -> Result<i32, 
     // Also rejects an empty score row: `0 % n_group == 0` passes the
     // divisibility test above and only the group width catches it.
     let experts_per_group = n_experts / n_group;
-    if experts_per_group < 2 {
-        return Err(GroupMaskSkip::GroupTooSmall);
+    if experts_per_group < 1 {
+        return Err(GroupMaskSkip::EmptyGroup);
     }
     Ok(experts_per_group)
 }
@@ -2595,13 +2592,31 @@ fn report_group_mask_skipped(skip: GroupMaskSkip, shape: &[i32], n_group: i32, t
     );
 }
 
+/// What [`group_mask_scores_with_fill`] writes into the experts of a dropped
+/// group.
+///
+/// [`Zero`](Self::Zero) is upstream `bailing_moe` / `bailing_moe_linear` /
+/// DeepSeek: the dropped experts score 0, which is below any sigmoid or
+/// softmax score they could hold. It is wrong when a router correction bias
+/// can make a **kept** score negative, because 0 then outranks it: upstream
+/// `bailing_hybrid` fills `-inf` for that reason. See
+/// [`BailingMoeGate`](crate::models::bailing_moe::BailingMoeGate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupMaskFill {
+    /// Write `0.0` into the dropped experts' selection scores.
+    #[default]
+    Zero,
+    /// Write `-inf` into the dropped experts' selection scores.
+    NegInf,
+}
+
 /// Group-based expert masking for MoE gates with n_group > 1.
 ///
-/// Selects the top `topk_group` expert groups (by sum of top-2 scores per group)
-/// and zeros out scores for experts in non-selected groups.
+/// Selects the top `topk_group` expert groups (by sum of up to two highest scores per group)
+/// and fills the scores of experts in non-selected groups with `0.0`.
 ///
-/// Used by: BailingMoe, DeepSeekV3, DeepSeekV32, Dots1, ExaOneMoe, GLM4Moe,
-///          GLM4MoeLite, SolarOpen
+/// Used by: AfMoE, DeepSeekV3, DeepSeekV32, Dots1, ExaOneMoe, GLM4Moe,
+///          GLM4MoeLite, HyV4Moe, MiMoV2Flash, SolarOpen.
 ///
 /// # Bounds
 ///
@@ -2624,8 +2639,7 @@ fn report_group_mask_skipped(skip: GroupMaskSkip, shape: &[i32], n_group: i32, t
 ///   first forward pass rather than a load error.
 /// - `topk_group == 0` gives `k == n_group`, zeroing every group.
 /// - `n_experts % n_group != 0` truncated `experts_per_group` and threw in the
-///   reshape; fewer than two experts per group threw in the top-2
-///   `argpartition`, since a group is scored by the sum of its top two.
+///   reshape.
 ///
 /// This is not a substitute for load-time validation. A family that wants a bad
 /// config to be a load error keeps its own check, as Bailing MoE does in
@@ -2633,6 +2647,25 @@ fn report_group_mask_skipped(skip: GroupMaskSkip, shape: &[i32], n_group: i32, t
 ///
 /// Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/deepseek_v3.py (group_expert_select)
 pub fn group_mask_scores(scores: &MlxArray, n_group: i32, topk_group: i32) -> UniquePtr<MlxArray> {
+    group_mask_scores_with_fill(scores, n_group, topk_group, GroupMaskFill::Zero)
+}
+
+/// [`group_mask_scores`] with a caller-chosen fill for the dropped experts.
+///
+/// Upstream Bailing Hybrid and Omoikane use
+/// [`GroupMaskFill::NegInf`]: a router correction bias can drive a **kept**
+/// score below zero, and the zero fill would then rank every dropped expert
+/// above it. The mask itself is identical, including the skip when
+/// `topk_group == n_group` and the unmasked fallback for an out-of-range pair.
+///
+/// Used by: [`group_mask_scores`], BailingMoe and BailingMoeLinear (`Zero`),
+///          Bailing Hybrid, BailingMoeV3 and Omoikane (`NegInf`).
+pub fn group_mask_scores_with_fill(
+    scores: &MlxArray,
+    n_group: i32,
+    topk_group: i32,
+    fill: GroupMaskFill,
+) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(scores);
     let experts_per_group = match group_mask_plan(&shape, n_group, topk_group) {
         Ok(experts_per_group) => experts_per_group,
@@ -2649,21 +2682,30 @@ pub fn group_mask_scores(scores: &MlxArray, n_group: i32, topk_group: i32) -> Un
     // Unflatten: [n, n_experts] -> [n, n_group, experts_per_group]
     let grouped = mlxcel_core::reshape(scores, &[n, n_group, experts_per_group]);
 
-    // Compute group_scores = sum of top-2 expert scores per group
-    let neg_grouped = mlxcel_core::negative(&grouped);
-    let part_idx = mlxcel_core::argpartition(&neg_grouped, 1, -1); // kth=1 for top-2
-    let top2_idx = slice_axis(&part_idx, -1, 0, 2); // [n, n_group, 2]
-    let top2_vals = mlxcel_core::take_along_axis(&grouped, &top2_idx, -1); // [n, n_group, 2]
-    let group_scores = mlxcel_core::sum_axis(&top2_vals, -1, true); // [n, n_group, 1]
+    // A singleton already is its group's score. For wider groups, sum the top two.
+    let group_scores = if experts_per_group == 1 {
+        mlxcel_core::copy(&grouped)
+    } else {
+        let neg_grouped = mlxcel_core::negative(&grouped);
+        let part_idx = mlxcel_core::argpartition(&neg_grouped, 1, -1);
+        let top2_idx = slice_axis(&part_idx, -1, 0, 2);
+        let top2_vals = mlxcel_core::take_along_axis(&grouped, &top2_idx, -1);
+        mlxcel_core::sum_axis(&top2_vals, -1, true)
+    };
 
-    // Find bottom-k groups to zero out (k = n_group - topk_group)
+    // Find bottom-k groups to drop (k = n_group - topk_group)
     let k = n_group - topk_group;
     let group_idx = mlxcel_core::argpartition(&group_scores, k - 1, -2); // [n, n_group, 1]
     let group_idx = slice_axis(&group_idx, -2, 0, k); // [n, k, 1]
 
-    // Zero out experts in non-selected groups
-    let zero = mlxcel_core::full_f32(&[1], 0.0, mlxcel_core::array_dtype(&grouped));
-    let grouped = mlxcel_core::put_along_axis(&grouped, &group_idx, &zero, -2);
+    // Fill the experts of the dropped groups. See [`GroupMaskFill`] for why the
+    // value is not always 0.
+    let value = match fill {
+        GroupMaskFill::Zero => 0.0,
+        GroupMaskFill::NegInf => f32::NEG_INFINITY,
+    };
+    let fill_value = mlxcel_core::full_f32(&[1], value, mlxcel_core::array_dtype(&grouped));
+    let grouped = mlxcel_core::put_along_axis(&grouped, &group_idx, &fill_value, -2);
 
     // Flatten back: [n, n_group, experts_per_group] -> [n, n_experts]
     mlxcel_core::reshape(&grouped, &[n, n_experts])
@@ -2811,8 +2853,10 @@ mod tests {
     /// checks availability and runs its graph. Parallel libtest workers can
     /// otherwise observe a temporary CPU guard from an unrelated test and
     /// either skip this test or make the kernel decline midway through it.
-    fn metal_kernel_or_skip() -> Option<mlxcel_core::streams::DefaultDeviceLock> {
-        let device = mlxcel_core::streams::lock_default_device();
+    /// `mlx_test_guard` holds the default-device lock and also keeps the graph
+    /// off the GPU stream while another test evaluates there (issue #3660).
+    fn metal_kernel_or_skip() -> Option<crate::models::embedding_test_support::MlxTestGuard> {
+        let device = crate::models::embedding_test_support::mlx_test_guard();
         if !mlxcel_core::metal_is_available() {
             eprintln!("no Metal backend; the switch_gate_up kernel is Metal, skipping");
             return None;
@@ -2849,6 +2893,7 @@ mod tests {
 
     #[test]
     fn expert_scales_broadcast_over_multiple_tokens_and_experts() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut weights = WeightMap::new();
         let gate: Vec<f32> = (0..12).map(|i| (i as f32 + 1.0) / 20.0).collect();
         let up: Vec<f32> = (0..12).map(|i| (i as f32 + 2.0) / 17.0).collect();
@@ -2906,6 +2951,7 @@ mod tests {
 
     #[test]
     fn moe_weighted_sum_preserves_bf16_output_dtype() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let expert_f32 = mlxcel_core::from_slice_f32(
             &[
                 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, //
@@ -2925,6 +2971,7 @@ mod tests {
 
     #[test]
     fn moe_weighted_sum_preserves_f16_output_dtype() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let expert_f32 = mlxcel_core::from_slice_f32(
             &[
                 1.0, 0.0, 3.0, 0.0, 5.0, 0.0, 7.0, 0.0, //
@@ -3444,6 +3491,7 @@ mod tests {
 
     #[test]
     fn stacked_experts_outlive_the_weight_map_they_were_borrowed_from() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // The per-expert stack is now built from pointers borrowed out of the
         // `WeightMap` rather than from copies (issue #948). That is only sound
         // because the C++ `stack` shim copies each refcounted `mx::array` handle
@@ -3838,6 +3886,7 @@ mod tests {
     /// path it wraps.
     #[test]
     fn group_mask_scores_zeroes_only_the_weakest_groups_in_range() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
 
         #[rustfmt::skip]
@@ -3881,6 +3930,8 @@ mod tests {
         assert_eq!(group_mask_plan(&row, 2, 1), Ok(8));
         assert_eq!(group_mask_plan(&row, 8, 4), Ok(2));
 
+        assert_eq!(group_mask_plan(&row, 16, 8), Ok(1));
+
         // Masks nothing, and says nothing: both are ordinary configurations.
         assert_eq!(group_mask_plan(&row, 1, 1), Err(GroupMaskSkip::NotGrouped));
         assert_eq!(
@@ -3908,12 +3959,8 @@ mod tests {
             Err(GroupMaskSkip::UnevenGroups)
         );
         assert_eq!(
-            group_mask_plan(&row, 16, 8),
-            Err(GroupMaskSkip::GroupTooSmall)
-        );
-        assert_eq!(
             group_mask_plan(&[1, 0], 4, 2),
-            Err(GroupMaskSkip::GroupTooSmall),
+            Err(GroupMaskSkip::EmptyGroup),
             "an empty score row passes divisibility, so only the group width catches it"
         );
         assert_eq!(
@@ -3932,7 +3979,7 @@ mod tests {
             GroupMaskSkip::InvalidGroupCount,
             GroupMaskSkip::TopkGroupOutOfRange,
             GroupMaskSkip::UnevenGroups,
-            GroupMaskSkip::GroupTooSmall,
+            GroupMaskSkip::EmptyGroup,
             GroupMaskSkip::BadScoreShape,
         ] {
             assert!(skip.is_config_error(), "{skip:?} must be reported");
@@ -3947,6 +3994,7 @@ mod tests {
     /// tie-break order while the weights stay plausible.
     #[test]
     fn group_mask_scores_leaves_scores_untouched_when_topk_group_exceeds_n_group() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, 5)),
@@ -3958,6 +4006,7 @@ mod tests {
     /// `n_group + k`, zeroing the wrong *number* of groups. Also silent.
     #[test]
     fn group_mask_scores_leaves_scores_untouched_when_topk_group_is_well_past_n_group() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, 6)),
@@ -3971,6 +4020,7 @@ mod tests {
     /// assertion at all is the point of this test.
     #[test]
     fn group_mask_scores_returns_instead_of_aborting_when_topk_group_is_far_out_of_range() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, 8)),
@@ -3982,6 +4032,7 @@ mod tests {
     /// silent shape as `n_group + 1`.
     #[test]
     fn group_mask_scores_leaves_scores_untouched_when_topk_group_is_zero() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, 0)),
@@ -3995,6 +4046,7 @@ mod tests {
     /// regime from the other direction.
     #[test]
     fn group_mask_scores_returns_instead_of_aborting_when_topk_group_is_negative() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, -1)),
@@ -4011,6 +4063,7 @@ mod tests {
     /// It stays the identity and is not reported as a bad config.
     #[test]
     fn group_mask_scores_is_the_identity_when_topk_group_equals_n_group() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, 4)),
@@ -4022,6 +4075,7 @@ mod tests {
     /// threw one step before the `topk_group` arithmetic was ever reached.
     #[test]
     fn group_mask_scores_returns_instead_of_aborting_when_experts_do_not_divide_evenly() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 3, 2)),
@@ -4029,14 +4083,14 @@ mod tests {
         );
     }
 
-    /// Group scoring sums each group's top two experts, so `argpartition(kth =
-    /// 1)` on a one-expert group axis is out of range and threw.
     #[test]
-    fn group_mask_scores_returns_instead_of_aborting_when_a_group_holds_one_expert() {
-        let scores = grouped_scores_16();
+    fn group_mask_scores_drops_two_singleton_groups() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let scores = mlxcel_core::from_slice_f32(&[-3.0, -1.0, -4.0, -2.0], &[1, 4]);
+        let masked = group_mask_scores_with_fill(&scores, 4, 2, GroupMaskFill::NegInf);
         assert_eq!(
-            row_f32(&group_mask_scores(&scores, 16, 8)),
-            GROUPED_SCORES_16.to_vec()
+            row_f32(&masked),
+            vec![f32::NEG_INFINITY, -1.0, f32::NEG_INFINITY, -2.0]
         );
     }
 
@@ -4045,6 +4099,7 @@ mod tests {
     /// additionally divided by zero in `experts_per_group`.
     #[test]
     fn group_mask_scores_leaves_scores_untouched_when_grouping_is_disabled() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         for n_group in [1, 0, -1] {
             assert_eq!(

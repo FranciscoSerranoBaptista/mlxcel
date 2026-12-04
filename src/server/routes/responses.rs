@@ -61,7 +61,7 @@ use crate::server::tool_calls;
 use crate::server::tool_calls::stream_filter::StreamFilter;
 use crate::server::types::ErrorResponse;
 use crate::server::types::responses_request::CreateResponseRequest;
-use crate::server::types::responses_response::{ResponseObject, ResponseStatus};
+use crate::server::types::responses_response::{ResponseErrorBody, ResponseObject, ResponseStatus};
 #[cfg(test)]
 use crate::server::types::responses_response::{ResponseOutputItem, ResponseReasoningPart};
 use crate::server::{AppState, LiveSettings};
@@ -72,7 +72,7 @@ fn generation_error_to_response(err: anyhow::Error) -> ErrorResponse {
 
 use super::responses_auto_compact::{
     AutoCompaction, apply_auto_compaction, cap_output_tokens, clamp_reasoning_budget, final_status,
-    mark_incomplete_output, parse_context_management, prepend_compaction_item,
+    mark_incomplete_output, parse_context_management, prepend_compaction_item, stopped_at_limit,
 };
 
 use super::responses_run::{
@@ -87,6 +87,21 @@ use super::chat::{
 use crate::server::request_options::{
     chat_carries_loop_amplifier, resolve_server_max_tokens_with_live,
 };
+
+/// A rejected call is a failed response only if there is no usable sibling
+/// and generation ended naturally (rather than at its output limit).
+pub(super) fn tool_parse_error(
+    parsed: Option<&tool_calls::types::ToolCallParseResult>,
+    finish_reason: &str,
+) -> Option<ResponseErrorBody> {
+    parsed
+        .filter(|p| p.failed(finish_reason))
+        .map(|p| ResponseErrorBody {
+            error_type: Some("server_error"),
+            code: "tool_call_parse_error".to_string(),
+            message: p.errors[0].clone(),
+        })
+}
 
 /// POST /v1/responses
 pub async fn create_response(
@@ -380,7 +395,7 @@ async fn non_stream_create_response(
         &render_request,
         live.chat_template_kwargs.as_ref(),
         prompt_cache_enabled,
-        state.should_render_history_boundary_snapshot(),
+        state.history_boundary_render(),
         state.prefill_assistant(),
         &state.thinking_markers,
         &state.video_dir_allowlist,
@@ -491,9 +506,15 @@ async fn non_stream_create_response(
     );
 
     // Parse tool calls (reuse chat-path helpers).
-    let parsed_tools = if tool_calls::should_parse_tool_calls(&translated.chat_request) {
+    let parse_tools = tool_calls::should_parse_tool_calls(&translated.chat_request);
+    let complete_prefix = parse_tools
+        .then(|| tool_calls::inkling_output_at_limit(&result.text, &result.finish_reason))
+        .flatten();
+    let parse_text = complete_prefix.unwrap_or(&result.text);
+    let at_limit = stopped_at_limit(auto.as_ref(), &result.finish_reason, parse_tools);
+    let parsed_tools = if parse_tools {
         Some(tool_calls::parse_tool_calls_with_context(
-            &result.text,
+            parse_text,
             translated.chat_request.tools.as_deref(),
             primed_open_thinking,
         ))
@@ -501,7 +522,7 @@ async fn non_stream_create_response(
         None
     };
     let (visible_text, reasoning_text) =
-        split_reasoning(&result.text, parsed_tools.as_ref(), primed_open_thinking);
+        split_reasoning(parse_text, parsed_tools.as_ref(), primed_open_thinking);
     let reasoning_tokens =
         count_reasoning_tokens_off_executor(&state.tokenizer, reasoning_text.as_deref()).await;
     // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, only for a tokenizer
@@ -514,7 +535,8 @@ async fn non_stream_create_response(
     // Remember the `reasoning` item this reply carries for a follow-up that
     // echoes only the message item (#2118). A tool-calling turn is echoed back
     // with its function calls, which the store never fills.
-    if !parsed_tools.as_ref().is_some_and(|p| p.has_tool_calls()) {
+    let error = tool_parse_error(parsed_tools.as_ref(), &result.finish_reason);
+    if error.is_none() && !parsed_tools.as_ref().is_some_and(|p| p.has_tool_calls()) {
         crate::server::reasoning_echo::record_reply(
             &state,
             echo_scope.as_ref(),
@@ -525,7 +547,11 @@ async fn non_stream_create_response(
     }
 
     let completed_at = crate::server::clock::unix_seconds_now() as f64;
-    let (status, incomplete_reason) = final_status(auto.as_ref(), &result.finish_reason);
+    let (status, incomplete_reason) = if error.is_some() {
+        (ResponseStatus::Failed, None)
+    } else {
+        final_status(at_limit)
+    };
     let mut response = build_response_object(OutboundContext {
         response_id: response_id.clone(),
         model_id: model_id.clone(),
@@ -541,7 +567,7 @@ async fn non_stream_create_response(
         parsed_tool_calls: parsed_tools.as_ref(),
         max_tool_calls: request.max_tool_calls,
         request: &request,
-        error: None,
+        error,
         incomplete_reason,
         finish_reason: result.finish_reason.clone(),
     });
@@ -1282,6 +1308,40 @@ mod tests {
             ),
             Err("xtc_probability must be between 0.0 and 1.0")
         );
+    }
+
+    #[test]
+    fn responses_forwards_ignore_eos_into_generate_options() {
+        // #3386: the flattened `SamplingParams` carries `ignore_eos`, so
+        // `/v1/responses` resolves it like `/v1/chat/completions`.
+        use crate::server::ServerConfig;
+        use crate::server::routes::chat::build_generate_options;
+
+        for (default, body, expected) in [
+            (
+                false,
+                r#"{"model":"m","input":"hi","ignore_eos":true}"#,
+                true,
+            ),
+            (
+                true,
+                r#"{"model":"m","input":"hi","ignore_eos":false}"#,
+                false,
+            ),
+            (true, r#"{"model":"m","input":"hi"}"#, true),
+        ] {
+            let config = ServerConfig {
+                default_ignore_eos: default,
+                ..ServerConfig::default()
+            };
+            let request: CreateResponseRequest = serde_json::from_str(body).unwrap();
+            let translated = responses_request_to_chat(&request, None, None).unwrap();
+            assert_eq!(
+                build_generate_options(&translated.chat_request.params, &config, false).ignore_eos,
+                expected,
+                "{body}"
+            );
+        }
     }
 
     #[test]

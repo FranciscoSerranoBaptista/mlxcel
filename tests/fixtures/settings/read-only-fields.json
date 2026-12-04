@@ -37,6 +37,10 @@
       ]
     },
     {
+      "name": "stall_timeout_seconds",
+      "sub_fields": []
+    },
+    {
       "name": "sleep_idle_seconds",
       "sub_fields": []
     },
@@ -265,6 +269,10 @@
       "sub_fields": []
     },
     {
+      "name": "max_num_batched_tokens",
+      "sub_fields": []
+    },
+    {
       "name": "enable_preemption",
       "sub_fields": []
     },
@@ -383,6 +391,10 @@
       "sub_fields": []
     },
     {
+      "name": "swa_full",
+      "sub_fields": []
+    },
+    {
       "name": "kv_cache_budget",
       "sub_fields": []
     },
@@ -427,6 +439,10 @@
       ]
     },
     {
+      "name": "diffusing_interval",
+      "sub_fields": []
+    },
+    {
       "name": "model_is_gemma4_family",
       "sub_fields": []
     }
@@ -461,6 +477,7 @@
       "fp16",
       "fp16+turbo3",
       "fp16+turbo4",
+      "fp8_e4m3",
       "int8",
       "turbo4",
       "turbo4-delegated"

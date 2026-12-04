@@ -265,6 +265,7 @@ impl BatchScheduler {
     pub fn run(&mut self) {
         install_thread_local_default_stream(self.generation_stream.as_ref());
         self.warn_context_shift_fallback_once();
+        self.warn_swa_full_no_effect_once();
 
         loop {
             // 1. Non-blocking drain of all pending requests
@@ -283,11 +284,12 @@ impl BatchScheduler {
             match action {
                 BatchSchedulerAction::Prefill(seq_id) => {
                     // Admission / chunked-prefill interleave / preemption all
-                    // change batch membership; tear down any prebuilt lookahead
-                    // (trimming its speculative KV) before the prefill runs so
-                    // the next decode rebuilds against the new batch (#632
-                    // invalidation).
-                    self.discard_lookahead();
+                    // change batch membership. A pipelined decode-graph
+                    // lookahead is kept for the next decode tick to join the
+                    // new rows to (#3669, `admission_join`); any other is torn
+                    // down (trimming its speculative KV) before the prefill
+                    // runs (#632 invalidation).
+                    self.prepare_admission();
                     // Use batched prefill when max_batch_prefill > 1 and at
                     // least 2 requests are waiting, otherwise take the regular
                     // single-request path so there is zero overhead for the
@@ -299,6 +301,7 @@ impl BatchScheduler {
                     // unchunked `[L, L]` a single-row batched forward would
                     // build).
                     self.execute_prefill_action(seq_id);
+                    self.batch_observability.record_scheduler_step();
                     // A classic action ran: the next tick goes back to the
                     // in-flight speculative slice, if any (issue #734).
                     self.speculative_slice_yielded = false;
@@ -306,6 +309,7 @@ impl BatchScheduler {
                 }
                 BatchSchedulerAction::Decode(ids) => {
                     self.execute_decode_step(&ids);
+                    self.batch_observability.record_scheduler_step();
                     // A classic action ran: the next tick goes back to the
                     // in-flight speculative slice, if any (issue #734).
                     self.speculative_slice_yielded = false;
@@ -320,31 +324,46 @@ impl BatchScheduler {
                     // explains why that split is the useful experiment.
                     //
                     // Same #632 invalidation invariant as the Prefill arm.
-                    // Like the SpeculativeRound arm's discard, this is a
-                    // guaranteed no-op rather than load-bearing cleanup:
-                    // `lookahead_safe()` returns false whenever a chunked
-                    // prefill is parked, so no lookahead can exist on any tick
-                    // that reaches here, and the decode below cannot build one.
-                    // Kept so the invariant holds by construction if that
-                    // precondition ever changes.
-                    self.discard_lookahead();
+                    // Without the admission join this discard is a no-op kept
+                    // for the invariant: `lookahead_safe()` is false while a
+                    // chunked prefill is parked, so no lookahead exists here.
+                    // With the join (#3669, CUDA) the decode keeps and primes
+                    // one, and `prepare_admission` settles it before the chunk
+                    // runs, as in `execute_budgeted_step`.
+                    let join = self.admission_joins_pipeline();
+                    if !join {
+                        self.discard_lookahead();
+                    }
                     // Decode runs first, against the id set `decide_action`
                     // captured. The terminal chunk calls `finish_prefill`,
                     // which admits the prompt into the active batch; decoding
                     // first keeps that id set valid for this tick and lets the
                     // freshly admitted sequence start decoding on the next one.
                     self.execute_decode_step(&ids);
+                    self.batch_observability.record_scheduler_step();
+                    if join {
+                        self.prepare_admission();
+                    }
                     // Count the tick only when a chunk really ran. The counter
                     // is this prototype's dispatch proof, so it must not move
                     // on a tick where the parked sequence was already drained
                     // or aborted.
                     if self.continue_chunked_prefill() {
+                        self.batch_observability.record_scheduler_step();
                         self.batch_observability.record_mixed_step();
                     }
                     // A classic action ran: the next tick goes back to the
                     // in-flight speculative slice, if any (issue #734).
                     self.speculative_slice_yielded = false;
                     self.publish_metrics();
+                }
+                BatchSchedulerAction::BudgetedStep(ids) => {
+                    // Issue #3670 (`--max-num-batched-tokens`): decode every
+                    // active row, then the prefill pieces the budget planned,
+                    // in this tick. See `budgeted_step.rs`.
+                    // Metrics publish at the top of the loop, as for Decode.
+                    self.execute_budgeted_step(&ids);
+                    self.speculative_slice_yielded = false;
                 }
                 BatchSchedulerAction::SpeculativeRound => {
                     // Same invariant as the Prefill arm: any action that can
@@ -356,6 +375,7 @@ impl BatchScheduler {
                     // guaranteed no-op kept for the invariant.
                     self.discard_lookahead();
                     self.execute_speculative_slice_round();
+                    self.batch_observability.record_scheduler_step();
                     // Yield the next tick to the classic actions when they
                     // have work, so classic rows advance between rounds.
                     self.speculative_slice_yielded = true;
@@ -367,6 +387,7 @@ impl BatchScheduler {
                     // so a warm-up here cannot delay a foreground request that
                     // exists; the guard below re-checks in case a request
                     // arrived between the decision and now.
+                    self.batch_observability.scheduler_idle();
                     self.run_next_prompt_cache_warmup();
                     self.publish_metrics();
                 }
@@ -377,6 +398,7 @@ impl BatchScheduler {
                 // means no decode batch and no queued prefill, so nothing is
                 // in flight to lose.
                 BatchSchedulerAction::Idle => {
+                    self.batch_observability.scheduler_idle();
                     let received = match self.sleep_idle {
                         Some(window) => self
                             .request_rx
@@ -410,6 +432,7 @@ impl BatchScheduler {
             // 4. Clean up completed sequences
             self.finalize_completed();
         }
+        self.batch_observability.scheduler_idle();
     }
 
     pub(super) fn publish_metrics(&self) {
@@ -436,5 +459,6 @@ impl BatchScheduler {
         // makes the answer readable from `/health` without a profiler.
         self.batch_observability
             .update_paged_decode_gauges(mlxcel_core::cache::paged_batch_decode_stats());
+        self.publish_sliding_retired_gauges();
     }
 }

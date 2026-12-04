@@ -34,6 +34,8 @@ use crate::models::gated_delta::{
 };
 use crate::models::kimi_linear::{Quantization, ShortConv1d};
 use crate::models::switch_layers::situ_activation;
+use mlxcel_core::cache::SequenceId;
+use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedLinear};
 use mlxcel_core::utils::{array_to_vec_f32, create_causal_mask};
 use mlxcel_core::weights::WeightMap;
@@ -549,6 +551,7 @@ fn stripped_raw(config: &KimiK3TextConfig) -> WeightMap {
 
 #[test]
 fn situ_matches_formula() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let up = noise_arr(&[2, 3, 5], 7, 6.0);
     let gate = noise_arr(&[2, 3, 5], 8, 6.0);
     let up_v = read(&up);
@@ -588,6 +591,7 @@ fn situ_matches_formula() {
 
 #[test]
 fn gated_delta_lower_bound_gate_range() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let h = KDA_HEADS as i32;
     let d = KDA_HEAD_DIM as i32;
     let a_log = arr(&[0.0, 1.0], &[h, 1]);
@@ -646,6 +650,7 @@ fn kda_attention(config: &KimiK3TextConfig, layer: usize) -> KimiK3DeltaAttentio
 
 #[test]
 fn kda_fused_qkv_equals_separate_projections() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let attn = kda_attention(&config, 0);
     let x = noise_arr(&[1, 16, HIDDEN as i32], 21, 2.0);
@@ -700,6 +705,7 @@ fn kda_fused_qkv_equals_separate_projections() {
 
 #[test]
 fn decode_matches_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let attn = kda_attention(&config, 0);
     let x = noise_arr(&[1, 16, HIDDEN as i32], 22, 2.0);
@@ -789,6 +795,7 @@ fn mla_reference(raw: &WeightMap, prefix: &str, x: &MlxArray) -> UniquePtr<MlxAr
 
 #[test]
 fn mla_q_lora_and_output_gate() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let weights = sanitized(&config);
     let prefix = "model.layers.1.self_attn";
@@ -833,6 +840,7 @@ fn mla_q_lora_and_output_gate() {
 /// and a warm two-token chunk on the absorbed side.
 #[test]
 fn mla_causal_mode_prefill_and_chunk_match_the_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let weights = sanitized(&config);
     let prefix = "model.layers.1.self_attn";
@@ -872,6 +880,7 @@ fn mla_causal_mode_prefill_and_chunk_match_the_reference() {
 
 #[test]
 fn latent_moe_forward_shapes_and_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let weights = sanitized(&config);
     let prefix = "model.layers.1.mlp";
@@ -964,6 +973,7 @@ fn latent_moe_forward_shapes_and_norm() {
 
 #[test]
 fn attn_res_mix_matches_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let d = HIDDEN as i32;
     let partial = noise_arr(&[1, 2, d], 51, 2.0);
     let w_eff = noise_arr(&[d, 1], 52, 1.0);
@@ -1020,6 +1030,7 @@ fn attn_res_mix_matches_reference() {
 
 #[test]
 fn attn_res_block_size_two_over_four_layers_stores_two_blocks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let weights = sanitized(&config);
     let model = KimiK3Model::from_weights(&weights, &config).expect("tiny model loads");
@@ -1041,6 +1052,7 @@ fn attn_res_block_size_two_over_four_layers_stores_two_blocks() {
 
 #[test]
 fn sanitize_mxfp4_experts_and_fused_conv() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut config = tiny_text_config();
     config.num_experts = 2;
     let mut raw = raw_checkpoint(
@@ -1238,6 +1250,7 @@ fn e2m1(code: u32) -> f32 {
 
 #[test]
 fn mxfp4_repack_matches_scalar_dequant() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One expert, 4 rows of 32 codes: every nibble value appears, low nibble
     // first inside each byte, with a different E8M0 scale per row.
     let mut config = tiny_text_config();
@@ -1291,6 +1304,7 @@ fn mxfp4_repack_matches_scalar_dequant() {
 
 #[test]
 fn prefill_is_causal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let weights = sanitized(&config);
     let model = KimiK3Model::from_weights(&weights, &config).expect("tiny model loads");
@@ -1335,6 +1349,7 @@ fn prefill_is_causal() {
 
 #[test]
 fn model_without_attention_residuals_takes_the_plain_residual_form() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut config = tiny_text_config();
     config.attn_res_block_size = None;
     let weights = sanitized(&config);
@@ -1704,9 +1719,11 @@ fn issue_2572_kimi_k3_native_batched_decode() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let make = || {
         let config = tiny_text_config();
-        KimiK3Model::from_weights(&sanitized(&config), &config).expect("tiny model loads")
+        crate::models::pooled_model::Pooled::new(
+            KimiK3Model::from_weights(&sanitized(&config), &config).expect("tiny model loads"),
+        )
     };
-    crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths_prepared_b1(
+    crate::models::batched_decode_harness::assert_model_owned_multistep_allowing_no_ids(
         make,
         &[0, 3, 0, 3],
     );
@@ -1818,6 +1835,7 @@ fn published_config_parses_and_derives_the_layer_schedule() {
 /// small-norm block are covered, the second being where the eps is live.
 #[test]
 fn kda_qk_norm_is_bit_identical_after_switching_to_normalize_qk() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = KimiK3Config::from_json_str(PUBLISHED_CONFIG).expect("published config parses");
     let text = &config.text_config;
     let head_dim = text.delta_head_dim();
@@ -1906,7 +1924,9 @@ fn kimi_k3_sequence_state_isolates_prepared_sequences() {
 
 crate::models::last_row_logits_harness::last_row_case!(kimi_k3_last_row_logits, || {
     let config = tiny_text_config();
-    KimiK3Model::from_weights(&sanitized(&config), &config).expect("tiny model loads")
+    crate::models::pooled_model::Pooled::new(
+        KimiK3Model::from_weights(&sanitized(&config), &config).expect("tiny model loads"),
+    )
 });
 
 /// The VLM wrapper's embeddings prefill goes through
@@ -1917,7 +1937,9 @@ fn kimi_k3_last_row_from_embeddings_matches_the_full_forward() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let make = || {
         let config = tiny_text_config();
-        KimiK3Model::from_weights(&sanitized(&config), &config).expect("tiny model loads")
+        crate::models::pooled_model::Pooled::new(
+            KimiK3Model::from_weights(&sanitized(&config), &config).expect("tiny model loads"),
+        )
     };
     let ids = mlxcel_core::from_slice_i32(&[3, 1, 4, 1, 5, 9, 2], &[1, 7]);
 
@@ -1936,5 +1958,61 @@ fn kimi_k3_last_row_from_embeddings_matches_the_full_forward() {
         let close = mlxcel_core::allclose(&row, &expected, 1e-4, 1e-4);
         mlxcel_core::eval(&close);
         assert!(mlxcel_core::item_bool(&close), "row {pos} differs");
+    }
+}
+
+#[test]
+fn issue_3327_kimi_k3_snapshot_round_trip_16_tokens_bit_exact() {
+    use mlxcel_core::cache::SequenceStateBackend;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let config = tiny_text_config();
+    let model = KimiK3Model::from_weights(&sanitized(&config), &config).expect("tiny model loads");
+    assert_eq!(
+        model.sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    let pooled = crate::models::pooled_model::Pooled::new(model);
+    let prompt_a = mlxcel_core::from_slice_i32(&[1, 2, 3, 4], &[1, 4]);
+    let prompt_b = mlxcel_core::from_slice_i32(&[5, 6, 7, 8], &[1, 4]);
+    let decode16: Vec<i32> = (0..16).map(|i| (i % 15) + 1).collect();
+
+    let seq_cold = SequenceId::from_raw(332731);
+    let seq_src = SequenceId::from_raw(332732);
+    let seq_dst = SequenceId::from_raw(332733);
+    for seq in [seq_cold, seq_src, seq_dst] {
+        pooled.prepare_sequence_state(seq);
+    }
+
+    let _ = pooled.forward_with_sequence_id(&prompt_a, Some(seq_cold), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&prompt_b, Some(seq_cold), &mut [], None);
+    let cold_bytes: Vec<Vec<u8>> = decode16
+        .iter()
+        .map(|&tok| {
+            let id = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+            let out = pooled.forward_with_sequence_id(&id, Some(seq_cold), &mut [], None);
+            mlxcel_core::eval(&out);
+            mlxcel_core::array_to_raw_bytes(&out)
+        })
+        .collect();
+
+    let _ = pooled.forward_with_sequence_id(&prompt_a, Some(seq_src), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&prompt_b, Some(seq_src), &mut [], None);
+    let snap = pooled
+        .snapshot_sequence_state(seq_src, 8)
+        .expect("kimi_k3 snapshot");
+    pooled
+        .restore_sequence_state(seq_dst, &snap)
+        .expect("kimi_k3 restore");
+
+    for (step, (&tok, want)) in decode16.iter().zip(&cold_bytes).enumerate() {
+        let id = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+        let out = pooled.forward_with_sequence_id(&id, Some(seq_dst), &mut [], None);
+        mlxcel_core::eval(&out);
+        assert_eq!(
+            mlxcel_core::array_to_raw_bytes(&out),
+            *want,
+            "kimi_k3 decode step {step} differs after snapshot restore"
+        );
     }
 }

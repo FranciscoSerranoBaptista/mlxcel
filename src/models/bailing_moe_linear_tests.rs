@@ -412,6 +412,7 @@ fn read_all(array: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn chunked_gla_matches_the_sequential_recurrence() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A sequence longer than the chunk length, so the inter-chunk carry is
     // exercised rather than skipped.
     let (heads, len, dim) = (3usize, 10usize, 4usize);
@@ -466,6 +467,7 @@ fn chunked_gla_matches_the_sequential_recurrence() {
 
 #[test]
 fn chunked_gla_carries_an_incoming_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The decode-then-prefill shape: a non-empty state entering a multi-token
     // call. Getting the `h_0 * exp(g * (i + 1))` term wrong is invisible without
     // this, because a prefill from an empty cache never reaches it.
@@ -534,6 +536,7 @@ fn chunked_gla_carries_an_incoming_state() {
 
 #[test]
 fn the_decode_step_agrees_with_a_one_token_chunk() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `gla_step` exists only to save ops on the hot path; it must be the same
     // arithmetic a single-token chunk performs.
     let (heads, dim) = (3usize, 4usize);
@@ -574,6 +577,7 @@ fn the_decode_step_agrees_with_a_one_token_chunk() {
 
 #[test]
 fn the_sequential_prefill_is_the_recurrence_it_claims_to_be() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `gla_sequential` is the default path and the one whose numbers must match
     // the reference, so it is pinned against the host-side transcription
     // directly rather than only through `gla_chunked`.
@@ -645,6 +649,7 @@ fn the_sequential_prefill_is_the_recurrence_it_claims_to_be() {
 
 #[test]
 fn the_first_token_of_a_fresh_state_is_not_decayed() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream skips the multiply on the first token (`h` is None), which is the
     // same as seeding with zeros only because 0 * anything is 0. A closed form
     // that applies `exp(g)^(t+1)` to a phantom initial state would shift every
@@ -667,6 +672,7 @@ fn the_first_token_of_a_fresh_state_is_not_decayed() {
 
 #[test]
 fn group_rms_norm_normalizes_within_groups_not_across_them() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Two groups of two, deliberately at very different magnitudes: a plain
     // RMSNorm over all four channels would leave the small group near zero,
     // while the grouped form brings both to unit RMS before the weight.
@@ -693,6 +699,7 @@ fn group_rms_norm_normalizes_within_groups_not_across_them() {
 
 #[test]
 fn group_rms_norm_applies_the_weight_after_flattening() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = to_array(&[1.0, 1.0, 2.0, 2.0], &[1, 4]);
     let weight = to_array(&[1.0, 2.0, 3.0, 4.0], &[4]);
     let norm = GroupRMSNorm::new(weight, 2, 1e-6).expect("groups divide the width");
@@ -1109,6 +1116,7 @@ fn a_dense_prefix_layer_is_validated_as_a_plain_mlp() {
 
 #[test]
 fn a_synthetic_model_builds_and_produces_finite_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_args();
     let weights = filled_weights(&args);
 
@@ -1145,6 +1153,7 @@ fn a_synthetic_model_builds_and_produces_finite_logits() {
 
 #[test]
 fn bailing_moe_linear_loaded_model_chunking_contract_is_safe() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_args();
     let weights = filled_weights(&args);
     let model = BailingMoeLinearModel::from_weights(&weights, &args).expect("the model builds");
@@ -1163,34 +1172,23 @@ fn bailing_moe_linear_loaded_model_chunking_contract_is_safe() {
     let second_prompt = language_model.forward(&three_tokens, &mut unused_caches, None);
     mlxcel_core::eval(&second_prompt);
 
-    let fallback_offset =
-        model
-            .sequence_state
-            .with_sequence_state(None, |caches| match &caches[0] {
-                BailingLinearCache::Linear(cache) => cache.offset,
-                BailingLinearCache::Attention(_) => panic!("layer 0 must use linear recurrence"),
-            });
+    let fallback_offset = model.fallback.borrow()[0].offset();
     assert_eq!(
         fallback_offset, 3,
         "a second no-ID prompt must replace, rather than inherit, fallback state"
     );
 
+    let pooled = crate::models::pooled_model::Pooled::new(model);
     let seq = SequenceId::from_raw(2287);
-    language_model.prepare_sequence_state(seq);
+    pooled.prepare_sequence_state(seq);
     let first_chunk =
-        language_model.forward_with_sequence_id(&two_tokens, Some(seq), &mut unused_caches, None);
+        pooled.forward_with_sequence_id(&two_tokens, Some(seq), &mut unused_caches, None);
     mlxcel_core::eval(&first_chunk);
     let second_chunk =
-        language_model.forward_with_sequence_id(&three_tokens, Some(seq), &mut unused_caches, None);
+        pooled.forward_with_sequence_id(&three_tokens, Some(seq), &mut unused_caches, None);
     mlxcel_core::eval(&second_chunk);
 
-    let continued_offset = model
-        .sequence_state
-        .with_sequence_state_ref(seq, |caches| match &caches[0] {
-            BailingLinearCache::Linear(cache) => cache.offset,
-            BailingLinearCache::Attention(_) => panic!("layer 0 must use linear recurrence"),
-        })
-        .expect("the prepared sequence state must remain available");
+    let continued_offset = pooled.with_layer_state(seq, |layers| layers[0].offset());
     assert_eq!(
         continued_offset, 5,
         "consecutive chunks carrying one sequence id must retain their state"
@@ -1218,10 +1216,10 @@ fn the_cache_flavour_follows_the_layer_schedule() {
     }
     let model = BailingMoeLinearModel::from_weights(&weights, &args).expect("the model builds");
 
-    let caches = model.make_internal_caches();
+    let caches = model.make_layer_states();
     assert_eq!(caches.len(), args.num_hidden_layers);
     for (idx, cache) in caches.iter().enumerate() {
-        let is_attention = matches!(cache, BailingLinearCache::Attention(_));
+        let is_attention = matches!(cache, mlxcel_core::cache::LayerState::Kv(_));
         assert_eq!(
             is_attention,
             args.is_global_layer(idx),
@@ -1242,10 +1240,12 @@ fn issue_2572_bailing_linear_native_batched_decode() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let make = || {
         let args = small_args();
-        BailingMoeLinearModel::from_weights(&filled_weights(&args), &args)
-            .expect("the synthetic hybrid model builds")
+        crate::models::pooled_model::Pooled::new(
+            BailingMoeLinearModel::from_weights(&filled_weights(&args), &args)
+                .expect("the synthetic hybrid model builds"),
+        )
     };
-    crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths(
+    crate::models::batched_decode_harness::assert_model_owned_multistep_allowing_no_ids(
         make,
         &[0, 0, 3, 0, 0, 3],
     );
@@ -1284,8 +1284,10 @@ fn bailing_moe_linear_last_row_logits_match_the_full_forward() {
     crate::models::last_row_logits_moe_tests::assert_last_row_logits_under_sequence_ids(
         || {
             let args = small_args();
-            BailingMoeLinearModel::from_weights(&filled_weights(&args), &args)
-                .expect("the model builds")
+            crate::models::pooled_model::Pooled::new(
+                BailingMoeLinearModel::from_weights(&filled_weights(&args), &args)
+                    .expect("the model builds"),
+            )
         },
         crate::models::last_row_logits_harness::TOKENS,
     );
@@ -1346,4 +1348,61 @@ fn a_bailing_attention_cache_round_trips_in_the_quantized_modes() {
         .snapshot_into(&mut snapshot, "layer1")
         .expect_err("Turbo4Delegated is not carried");
     assert!(err.contains("do not yet serialize"), "{err}");
+}
+
+#[test]
+fn issue_3327_bailing_moe_linear_snapshot_round_trip_16_tokens_bit_exact() {
+    use mlxcel_core::cache::SequenceStateBackend;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = small_args();
+    let model = BailingMoeLinearModel::from_weights(&filled_weights(&args), &args)
+        .expect("the synthetic hybrid model builds");
+    assert_eq!(
+        model.sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    let pooled = crate::models::pooled_model::Pooled::new(model);
+    let prompt_a = mlxcel_core::from_slice_i32(&[1, 2, 3, 4], &[1, 4]);
+    let prompt_b = mlxcel_core::from_slice_i32(&[5, 6, 7, 8], &[1, 4]);
+    let decode16: Vec<i32> = (0..16).map(|i| (i % 15) + 1).collect();
+
+    let seq_cold = SequenceId::from_raw(332711);
+    let seq_src = SequenceId::from_raw(332712);
+    let seq_dst = SequenceId::from_raw(332713);
+    for seq in [seq_cold, seq_src, seq_dst] {
+        pooled.prepare_sequence_state(seq);
+    }
+
+    let _ = pooled.forward_with_sequence_id(&prompt_a, Some(seq_cold), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&prompt_b, Some(seq_cold), &mut [], None);
+    let cold_bytes: Vec<Vec<u8>> = decode16
+        .iter()
+        .map(|&tok| {
+            let id = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+            let out = pooled.forward_with_sequence_id(&id, Some(seq_cold), &mut [], None);
+            mlxcel_core::eval(&out);
+            mlxcel_core::array_to_raw_bytes(&out)
+        })
+        .collect();
+
+    let _ = pooled.forward_with_sequence_id(&prompt_a, Some(seq_src), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&prompt_b, Some(seq_src), &mut [], None);
+    let snap = pooled
+        .snapshot_sequence_state(seq_src, 8)
+        .expect("bailing snapshot");
+    pooled
+        .restore_sequence_state(seq_dst, &snap)
+        .expect("bailing restore");
+
+    for (step, (&tok, want)) in decode16.iter().zip(&cold_bytes).enumerate() {
+        let id = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+        let out = pooled.forward_with_sequence_id(&id, Some(seq_dst), &mut [], None);
+        mlxcel_core::eval(&out);
+        assert_eq!(
+            mlxcel_core::array_to_raw_bytes(&out),
+            *want,
+            "bailing decode step {step} differs after snapshot restore"
+        );
+    }
 }

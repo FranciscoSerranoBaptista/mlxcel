@@ -54,6 +54,19 @@ moss-image-mlx NOTICE file, as required by Apache License 2.0 Section 4(d):
     torch_randn.py and the strip-decoding VAE are adapted from felix-ab/flux3-mlx (Apache License 2.0).
 
 
+FLUX.3 Image Klein (mlx-vlm, Black Forest Labs)
+-----------------------------------------------
+
+The FLUX.3 Image Klein port under src/imagegen/flux3/ derives from
+mlx-vlm's mlx_vlm/models/flux3 (Blaizzy/mlx-vlm#2537), covered by the MIT
+notice in the mlx-lm, mlx-vlm, and mlx-audio section below. mlx-vlm in turn
+credits Black Forest Labs' reference implementation,
+https://github.com/black-forest-labs/flux-3-image-klein, Copyright Black
+Forest Labs, licensed under the Apache License, Version 2.0. The FLUX.3 model
+weights are not distributed with mlxcel; they are published under the FLUX
+Kommunity License and are gated on the Hugging Face Hub.
+
+
 mlx-lm, mlx-vlm, and mlx-audio
 ------------------------------
 
@@ -122,6 +135,40 @@ tests/fixtures/depth_pro_2/reference.safetensors holds no weights, but its
 inverse-depth, depth, focal-length and field-of-view values are outputs that
 mlx-vlm computed with those checkpoints, on crops of the DAVIS frames already
 committed for Video Depth Anything.
+
+IDOL (mlx-vlm, Sperid Labs idol-sdk, diffusers Wan)
+---------------------------------------------------
+
+The IDOL port in src/vision/dense/idol/ is translated from mlx-vlm's
+mlx_vlm/models/idol (Blaizzy/mlx-vlm#2644), covered by the MIT notice in the
+mlx-lm, mlx-vlm, and mlx-audio section above. mlx-vlm in turn adapts the Idol
+SDK (https://github.com/speridlabs/idol-sdk, commit 4702a7f0), Copyright Sperid
+Labs, licensed under the Apache License, Version 2.0. The denoiser follows
+diffusers' transformer_wan.py
+(https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_wan.py),
+Copyright 2025 The Wan Team and The HuggingFace Team, licensed under the
+Apache License, Version 2.0.
+
+No model weights are part of this repository. speridlabs/idol is licensed
+under the Apache License, Version 2.0. The image encoders it uses,
+facebook/dinov3-vith16plus-pretrain-lvd1689m (DINOv3 License) and the VAE of
+black-forest-labs/FLUX.2-dev (FLUX.2-dev Non-Commercial License), keep their
+own licenses and are not redistributed. The test fixture
+tests/fixtures/idol/reference.safetensors holds no weights, but its latent,
+camera and Gaussian values are outputs that mlx-vlm computed with
+speridlabs/idol from seeded random inputs.
+
+LFM3-Audio (mlx-vlm, LiquidAI)
+--------------------------------
+
+The LFM3-Audio port in src/audio/lfm3_audio/ is translated from mlx-vlm's
+mlx_vlm/models/lfm3_audio (Blaizzy/mlx-vlm), covered by the MIT notice in the
+mlx-lm, mlx-vlm, and mlx-audio section above. mlx-vlm in turn adapts the
+Apache-2.0 reference implementation shipped with the LFM3-Audio checkpoint,
+Copyright (c) 2026 Liquid AI, Inc. No reference source file is copied or
+redistributed here. The checkpoint weights (LiquidAI/LFM3-Audio-2B and its MLX
+conversions) are licensed separately; no model weights are part of this
+repository.
 
 Inkling 2 Mini Metal kernels (mlx-vlm, mlx-dspark, MLX)
 -------------------------------------------------------
@@ -207,7 +254,7 @@ BSD 2-Clause license, reproduced verbatim as required:
 mlxcel WebUI browser runtime
 -----------------------------
 
-The bundled WebUI assets under src/webui/assets/ include production runtime code from React, React DOM, and Scheduler (https://react.dev/), Copyright (c) Meta Platforms, Inc. and affiliates, licensed under the MIT License. The same license text is shipped inside the offline WebUI bundle as third-party-licenses.txt so relocated binaries retain the required notice with the embedded JavaScript.
+The bundled WebUI assets (generated into src/webui/assets/ and embedded in release binaries) include production runtime code from React, React DOM, and Scheduler (https://react.dev/), Copyright (c) Meta Platforms, Inc. and affiliates, licensed under the MIT License. The same license text is shipped inside the offline WebUI bundle as third-party-licenses.txt so relocated binaries retain the required notice with the embedded JavaScript.
 
     MIT License
 
@@ -235,7 +282,7 @@ The bundled WebUI assets under src/webui/assets/ include production runtime code
 @lablup/ui-common (WebUI shared components)
 -------------------------------------------
 
-The bundled WebUI assets under src/webui/assets/ include compiled code and stylesheets of @lablup/ui-common 0.2.0-alpha.19 (https://github.com/lablup/ui-common), Copyright 2026 Lablup Inc., licensed under the Apache License, Version 2.0. The package's own NOTICE and LICENSE are also shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt. The following notice is carried forward verbatim from its NOTICE file, as required by Apache License 2.0 Section 4(d):
+The bundled WebUI assets (generated into src/webui/assets/) include compiled code and stylesheets of @lablup/ui-common 0.2.0-alpha.19 (https://github.com/lablup/ui-common), Copyright 2026 Lablup Inc., licensed under the Apache License, Version 2.0. The package's own NOTICE and LICENSE are also shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt. The following notice is carried forward verbatim from its NOTICE file, as required by Apache License 2.0 Section 4(d):
 
     @lablup/ui-common
     Copyright 2026 Lablup Inc.
@@ -314,7 +361,7 @@ The bundled WebUI assets under src/webui/assets/ include compiled code and style
 Astryx and other WebUI runtime packages
 ---------------------------------------
 
-Through @lablup/ui-common, the bundled WebUI assets under src/webui/assets/ also include code and stylesheets from @astryxdesign/core 0.7.11 and @astryxdesign/theme-neutral 0.7.11 (Astryx, https://github.com/facebook/astryx, Copyright (c) 2026 Meta Platforms, Inc., MIT License), the @stylexjs/stylex 0.19.0 runtime (https://github.com/facebook/stylex, Copyright (c) Meta Platforms, Inc. and affiliates, MIT License), lucide-react 1.59.0 (also a direct WebUI dependency, pinned to the same version, for the WebUI's own icons; https://github.com/lucide-icons/lucide, Copyright (c) 2026 Lucide Icons and Contributors, ISC License, with icons derived from Feather, Copyright (c) 2013-present Cole Bemis, MIT License), intl-messageformat 11.2.15 (https://github.com/formatjs/formatjs, Copyright (c) 2023, Oath Inc., BSD 3-Clause License), and @formatjs/icu-messageformat-parser 3.5.18, @formatjs/icu-skeleton-parser 2.1.11 and @formatjs/fast-memoize 3.1.7 (Copyright (c) 2023 FormatJS, MIT License). Their license texts are shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt.
+Through @lablup/ui-common, the bundled WebUI assets (generated into src/webui/assets/) also include code and stylesheets from @astryxdesign/core 0.7.11 and @astryxdesign/theme-neutral 0.7.11 (Astryx, https://github.com/facebook/astryx, Copyright (c) 2026 Meta Platforms, Inc., MIT License), the @stylexjs/stylex 0.19.0 runtime (https://github.com/facebook/stylex, Copyright (c) Meta Platforms, Inc. and affiliates, MIT License), lucide-react 1.59.0 (also a direct WebUI dependency, pinned to the same version, for the WebUI's own icons; https://github.com/lucide-icons/lucide, Copyright (c) 2026 Lucide Icons and Contributors, ISC License, with icons derived from Feather, Copyright (c) 2013-present Cole Bemis, MIT License), intl-messageformat 11.2.15 (https://github.com/formatjs/formatjs, Copyright (c) 2023, Oath Inc., BSD 3-Clause License), and @formatjs/icu-messageformat-parser 3.5.18, @formatjs/icu-skeleton-parser 2.1.11 and @formatjs/fast-memoize 3.1.7 (Copyright (c) 2023 FormatJS, MIT License). Their license texts are shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt.
 
 
 backend.ai-go (WebUI themes, palette and shared tokens)
@@ -337,7 +384,7 @@ Lablup Inc., licensed under the Apache License, Version 2.0:
   chrome-highlight values).
 
 The themes are compiled into webui/src/design-system/themes/built/ and into the
-bundled WebUI assets under src/webui/assets/. Colors were adjusted where needed
+bundled WebUI assets generated into src/webui/assets/. Colors were adjusted where needed
 to meet WCAG 2.2 AA against mlxcel's own surfaces.
 backend.ai-go ships no NOTICE file, so there is no upstream notice text to
 carry forward under Section 4(d); the Apache License, Version 2.0 text is in
@@ -812,6 +859,32 @@ module, adapted from the LFM3 checkpoint reference implementation,
 Copyright 2026 The HuggingFace Team, licensed under the Apache License,
 Version 2.0 (mlx_vlm/models/lfm3/LICENSE).
 
+LFM3-VL
+-------
+
+The LFM3-VL vision tower, projector and image/video processor in
+src/vision/encoders/lfm3_vl.rs, src/vision/connectors/lfm3_vl.rs and
+src/vision/processors/lfm3_vl.rs derive from mlx-vlm
+(https://github.com/Blaizzy/mlx-vlm, MIT project license) and its
+lfm3_vl module (mlx_vlm/models/lfm3_vl), adapted from the LFM3-VL
+checkpoint reference implementation, Copyright 2026 The HuggingFace
+Team, licensed under the Apache License, Version 2.0
+(mlx_vlm/models/lfm3/LICENSE).
+
+LFM3-Omni
+---------
+
+The LFM3-Omni composition in src/models/lfm3_omni.rs,
+src/loading/vlm_lfm3_omni.rs and src/vision/processors/lfm3_omni.rs derives
+from mlx-vlm (https://github.com/Blaizzy/mlx-vlm, MIT project license) and its
+lfm3_omni module (mlx_vlm/models/lfm3_omni), adapted from the LFM3-Omni
+checkpoint reference implementation, Copyright 2026 The HuggingFace Team,
+licensed under the Apache License, Version 2.0
+(mlx_vlm/models/lfm3/LICENSE). It composes the already-attributed LFM3,
+LFM3-VL and LFM3-Audio ports; no new neural module is translated. The
+checkpoint weights (LiquidAI/LFM3-Omni-2B and its MLX conversions) are
+licensed separately; no model weights are part of this repository.
+
 Granite for Docling
 ------------------
 
@@ -819,3 +892,34 @@ The Granite for Docling vision tower, connector, page processor and
 DeepStack integration derive from mlx-vlm (https://github.com/Blaizzy/mlx-vlm,
 MIT license, mlx_vlm/models/granite_docling) and the Hugging Face
 Transformers Granite Docling processor (Apache License, Version 2.0).
+
+Mistral Multimodal Embed
+------------------------
+
+The text and image encoders in src/models/mistral_contrastive.rs and the
+corresponding image preprocessing in src/vision/dense/preprocess.rs derive
+from Mistral AI's Apache-2.0 Mistral Multimodal Embed reference via mlx-vlm
+(https://github.com/Neywa-Labs/mlx-vlm, MIT project license).
+
+MiniCPM-V 4.7
+-------------
+
+The MiniCPM-V 4.7 canvas position implementation in
+src/vision/minicpmv4_7_rope.rs derives from the upstream CanvasRoPE
+implementation via mlx-vlm (https://github.com/Blaizzy/mlx-vlm, commit
+e928101a, MIT project license), Copyright 2026 OpenBMB and the HuggingFace
+Inc. team, licensed under the Apache License, Version 2.0.
+LiquidAI d1 on LFM3
+-------------------
+
+The d1 System One prompt, question normalization, packing, set-attention
+mask, readout and calibration code in src/decision/d1_lfm3/ derives from
+mlx-vlm (https://github.com/Blaizzy/mlx-vlm, MIT project license) and its
+d1_lfm3_vl and d1_lfm3_omni modules (Blaizzy/mlx-vlm#2611, merge 29e033ae).
+mlx-vlm in turn adapts the system_one code shipped with the LiquidAI d1
+checkpoints, Copyright (c) 2026 Liquid AI, Inc., under the LFM Open License
+v1.0 (LICENSE in the d1_lfm3_vl module and in the checkpoint repos). No
+reference source file is copied or redistributed here. The checkpoint
+weights (LiquidAI/d1-2B, LiquidAI/d1-Omni-2B and their MLX conversions) are
+licensed separately under the LFM Open License v1.0; no model weights are
+part of this repository.

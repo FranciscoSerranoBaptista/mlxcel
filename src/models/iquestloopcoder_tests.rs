@@ -365,6 +365,7 @@ fn both_caches_advance_together_and_the_local_one_stays_bounded() {
 
 #[test]
 fn gate_is_per_head_sigmoid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // gate_w = 0 and gate_b = [+10, -10] pin head 0's gate to ~1 (all global)
     // and head 1's to ~0 (all local), so the mixed output must equal the global
     // branch on head 0 and the local branch on head 1.
@@ -428,6 +429,7 @@ fn gate_is_per_head_sigmoid() {
 
 #[test]
 fn gate_reads_the_post_rope_query() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The gate must see the rotated query, which is the tensor that attends.
     // Rotation is identity only at position 0, so any later position separates
     // the two.
@@ -573,6 +575,7 @@ fn pass2_variant_diffs(seq_len: i32, window: usize) -> (f32, Vec<(Variant, f32)>
 
 #[test]
 fn pass2_matches_only_the_correct_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 12 tokens against a window of 4, so the local branch genuinely drops keys
     // and the unwindowed variant is separable. Below the window it would not be.
     let (diff_correct, wrong) = pass2_variant_diffs(12, 4);
@@ -592,6 +595,7 @@ fn pass2_matches_only_the_correct_reference() {
 
 #[test]
 fn pass2_uses_pass1_kv() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The standalone form of the `GlobalReadsPass2Kv` case, kept separate
     // because it is the single most damaging way to get this architecture
     // wrong: the model still generates fluent text off the wrong context.
@@ -646,6 +650,7 @@ fn pass2_uses_pass1_kv() {
 
 #[test]
 fn window_limits_local_branch() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // With window 4, the query at position 11 may attend only keys 8..11, so
     // rewriting keys 0..7 must leave its output untouched while changing the
     // output of a query whose window covers them.
@@ -713,6 +718,7 @@ fn window_limits_local_branch() {
 
 #[test]
 fn prefill_matches_incremental_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 96 tokens in one call versus 64 + 32 in two. This exercises both caches'
     // offsets, the shared RoPE offset in pass 2, and the rotating cache's
     // multi-token continuation path (which keeps window - 1 prior keys).
@@ -762,6 +768,7 @@ fn prefill_matches_incremental_decode() {
 /// continuation chunk directly.
 #[test]
 fn chunked_prefill_matches_single_pass_past_the_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const LEN: i32 = 218;
     let args = tiny_args(64, 2);
     let model = tiny_model(&args);
@@ -837,6 +844,7 @@ fn chunked_prefill_matches_single_pass_past_the_window() {
 
 #[test]
 fn forward_last_logits_matches_the_sliced_full_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args(4, 1);
     let model = tiny_model(&args);
     let ids = token_ids(7, 16);
@@ -856,7 +864,9 @@ fn forward_last_logits_matches_the_sliced_full_logits() {
 // Wrapper and server surface.
 
 #[test]
-fn wrapper_declares_model_owned_state_and_no_dense_caches() {
+fn wrapper_declares_scheduler_owned_state_and_no_dense_caches() {
+    use mlxcel_core::cache::{LayerStateKind, SequenceStateBackend};
+
     let args = tiny_args(4, 2);
     let wrapper = IQuestLoopCoderWrapper::new(tiny_model(&args));
 
@@ -867,28 +877,35 @@ fn wrapper_declares_model_owned_state_and_no_dense_caches() {
     );
 
     let layout = wrapper.sequence_state_layout();
-    assert_eq!(
-        layout.backend,
-        mlxcel_core::cache::SequenceStateBackend::ModelOwned,
-        "model-owned is what excludes this family from the prompt/prefix cache; the scheduler \
-         keys its bail on exactly this value"
-    );
+    assert_eq!(layout.backend, SequenceStateBackend::SchedulerOwned);
     assert_eq!(layout.num_layers, 2);
+    assert_eq!(
+        wrapper.layer_state_kinds(),
+        Some(vec![
+            LayerStateKind::composite([
+                LayerStateKind::Full,
+                LayerStateKind::sliding(args.loop_window_size as i32),
+            ]);
+            2
+        ])
+    );
     assert!(wrapper.supports_batching());
     assert!(!wrapper.supports_padded_prefill());
     assert!(
         !wrapper.supports_snapshot_reuse(),
-        "snapshot reuse is not wired for a dense + rotating cache pair"
+        "snapshot reuse stays off by design for IQuest-Coder Loop"
     );
     assert_eq!(wrapper.eos_token_ids(), vec![3]);
 }
 
 #[test]
 fn wrapper_isolates_concurrent_sequences() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::cache::SequenceId;
 
     let args = tiny_args(4, 1);
-    let wrapper = IQuestLoopCoderWrapper::new(tiny_model(&args));
+    let wrapper =
+        crate::models::pooled_model::Pooled::new(IQuestLoopCoderWrapper::new(tiny_model(&args)));
     let mut unused: Vec<mlxcel_core::layers::KVCache> = Vec::new();
 
     let a = SequenceId::from_raw(1360);
@@ -948,8 +965,28 @@ fn reset_runtime_state_clears_the_fallback_caches() {
 fn model_owned_batched_multistep() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     crate::models::batched_decode_harness::assert_model_owned_multistep(|| {
-        IQuestLoopCoderWrapper::new(tiny_model(&tiny_args(4, 2)))
+        crate::models::pooled_model::Pooled::new(IQuestLoopCoderWrapper::new(tiny_model(
+            &tiny_args(4, 2),
+        )))
     });
+}
+
+#[test]
+#[should_panic(expected = "forward_layer_state")]
+fn iquestloopcoder_bare_wrapper_refuses_sequence_id() {
+    let args = tiny_args(4, 1);
+    let wrapper = IQuestLoopCoderWrapper::new(tiny_model(&args));
+    let mut unused: Vec<mlxcel_core::layers::KVCache> = Vec::new();
+    let _ = wrapper.forward_with_sequence_id(
+        &token_ids(2, 16),
+        Some(mlxcel_core::cache::SequenceId::from_raw(77)),
+        &mut unused,
+        None,
+    );
+}
+
+pub(crate) fn tiny_iquestloopcoder_wrapper() -> IQuestLoopCoderWrapper {
+    IQuestLoopCoderWrapper::new(tiny_model(&tiny_args(4, 2)))
 }
 
 // Issue #2798: the pass-2 ring window is validated, not only checked for zero.

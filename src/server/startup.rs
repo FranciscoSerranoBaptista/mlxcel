@@ -162,6 +162,8 @@ pub struct ServerStartupConfig {
     /// after SIGTERM or SIGINT before they are aborted; `0` aborts at once.
     pub shutdown_timeout: u64,
     pub decode_timeout: u64,
+    /// Scheduler stall threshold in seconds (zero disables).
+    pub stall_timeout: u64,
     /// b10621 `--sleep-idle-seconds` (#1440); negative disables.
     pub sleep_idle_seconds: i64,
     /// `--api-prefix`, already validated by
@@ -312,6 +314,9 @@ pub struct ServerStartupConfig {
     /// #1011: `--prefill-grant-interval`. `None` keeps the env override /
     /// shipped default; `Some(0)` disables the fairness grant.
     pub prefill_grant_interval: Option<usize>,
+    /// #3670: `--max-num-batched-tokens`, the per-step token budget (`None`
+    /// keeps the tick alternation).
+    pub max_num_batched_tokens: Option<usize>,
     /// Preemption policy string from CLI (parsed into enum at build_server_config).
     pub preemption_policy: String,
     /// Force the legacy sequential worker, bypassing the batch scheduler.
@@ -613,6 +618,10 @@ pub struct ServerStartupConfig {
     /// request as `n_keep` on the native `/completion` route.
     pub n_keep: i64,
 
+    /// Opt-in full-size sliding-window KV retention (`--swa-full`, issue
+    /// #3257). Default `false`.
+    pub swa_full: bool,
+
     /// Paged KV pool block-budget directive (`--kv-cache-budget`). See the
     /// corresponding field on [`crate::server::ServerConfig`] for full
     /// semantics. `None` (the default) keeps the pool unbounded.
@@ -621,6 +630,11 @@ pub struct ServerStartupConfig {
     /// Paged KV admission watermark (`--kv-admission-watermark`, issue
     /// #2088). `None` keeps [`crate::server::DEFAULT_KV_ADMISSION_WATERMARK`].
     pub kv_admission_watermark: Option<f64>,
+
+    /// CUDA startup memory plan utilization (`--gpu-memory-utilization`,
+    /// issue #3664). `None` keeps
+    /// [`crate::server::memory_plan::DEFAULT_GPU_MEMORY_UTILIZATION`].
+    pub gpu_memory_utilization: Option<f64>,
 
     /// maximum number of responses kept in the
     /// [`crate::server::responses_store::ResponsesStore`]. `0` disables
@@ -684,6 +698,8 @@ pub struct ServerStartupConfig {
     /// `--max-denoising-steps` (issue #217 phase 3). Serve-level diffusion
     /// step-cap override; `None` keeps the checkpoint default.
     pub max_denoising_steps: Option<usize>,
+    /// Number of denoising steps between streamed diffusion progress updates.
+    pub diffusing_interval: usize,
     /// `--diffusion-sampler` (issue #217 phase 3).
     pub diffusion_sampler: String,
     /// `--diffusion-threshold` (issue #217 phase 3).
@@ -730,6 +746,7 @@ impl Default for ServerStartupConfig {
             http_timeout: crate::server::transport::DEFAULT_HTTP_TIMEOUT_SECS,
             shutdown_timeout: crate::server::transport::DEFAULT_SHUTDOWN_TIMEOUT_SECS,
             decode_timeout: crate::server::transport::DEFAULT_DECODE_TIMEOUT_SECS,
+            stall_timeout: 0,
             sleep_idle_seconds: -1,
             api_prefix: String::new(),
             sse_ping_interval: Some(std::time::Duration::from_secs(
@@ -781,6 +798,7 @@ impl Default for ServerStartupConfig {
             cors_policy: crate::server::CorsPolicy::default(),
             // #1011: unset -> scheduler resolves the env override / default.
             prefill_grant_interval: None,
+            max_num_batched_tokens: None,
             preemption_policy: "longest-first".to_string(),
             no_batch: false,
             // Serving-throughput default: batched prefill up to 4 requests (#628).
@@ -898,11 +916,13 @@ impl Default for ServerStartupConfig {
             max_kv_size: None,
             context_shift: false,
             n_keep: 0,
+            swa_full: false,
             // Serving-throughput default guard (#628): `auto` paged KV budget
             // pairs with the batched-decode default. Disable with
             // `--kv-cache-budget none`.
             kv_cache_budget: Some(crate::memory_estimate::PagedBudgetDirective::Auto),
             kv_admission_watermark: None,
+            gpu_memory_utilization: None,
             responses_store_max_entries: 1024,
             responses_store_max_bytes: super::responses_store::DEFAULT_RESPONSES_STORE_MAX_BYTES,
             responses_store_ttl_secs: 3600,
@@ -919,6 +939,7 @@ impl Default for ServerStartupConfig {
             #[cfg(feature = "surgery")]
             surgery_config_path: None,
             max_denoising_steps: None,
+            diffusing_interval: 1,
             diffusion_sampler: "entropy-bound".to_string(),
             diffusion_threshold: 0.9,
             rope_override: None,
@@ -1375,7 +1396,7 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // into a single token stream, which today is only the encoder-free Gemma 4
     // Unified model (issue #1349). Mirror `LoadedModel::supports_video_with_audio`
     // when another family gains it.
-    let video_with_audio = matches!(model_type, ModelType::Gemma4Unified);
+    let video_with_audio = matches!(model_type, ModelType::Gemma4Unified | ModelType::Lfm3Omni);
 
     // Every other checkpoint with a vision tower answers a `video_url` block by
     // decoding the clip and sending the sampled frames as ordered images
@@ -1971,6 +1992,7 @@ pub(super) fn build_server_config(
         reasoning_budget_message: startup.reasoning_budget_message.clone(),
         api_keys,
         decode_timeout_seconds: startup.decode_timeout,
+        stall_timeout_seconds: startup.stall_timeout,
         sleep_idle_seconds: startup.sleep_idle_seconds,
         api_prefix: startup.api_prefix.clone(),
         sse_ping_interval: startup.sse_ping_interval,
@@ -2066,6 +2088,7 @@ pub(super) fn build_server_config(
         // #1011: pass the explicit --prefill-grant-interval through untouched
         // (the scheduler resolves env / shipped default when this is None).
         prefill_grant_interval: startup.prefill_grant_interval,
+        max_num_batched_tokens: startup.max_num_batched_tokens,
         enable_preemption: startup.enable_preemption,
         preemption_policy: parse_preemption_policy(&startup.preemption_policy),
         no_batch: startup.no_batch,
@@ -2121,6 +2144,7 @@ pub(super) fn build_server_config(
         // prefix when it shifts.
         context_shift: startup.context_shift,
         n_keep: startup.n_keep,
+        swa_full: startup.swa_full,
         // forward the paged KV block-budget directive verbatim; the worker
         // resolves it to a concrete block count once the model is loaded.
         kv_cache_budget: startup.kv_cache_budget,
@@ -2148,6 +2172,7 @@ pub(super) fn build_server_config(
         // serve-level diffusion knobs (#217 phase 3); consumed only by the
         // DiffusionGemma worker loop.
         max_denoising_steps: startup.max_denoising_steps,
+        diffusing_interval: startup.diffusing_interval,
         diffusion_sampler: startup.diffusion_sampler.clone(),
         diffusion_threshold: startup.diffusion_threshold,
         // Global loop-detection override (issue #432) from `MLXCEL_LOOP_DETECTION`.
@@ -2357,6 +2382,7 @@ pub(crate) fn warmup_model(model_provider: &ModelProvider) -> Result<()> {
     model_provider.generate(
         "Hello".to_string(),
         ServerGenerateOptions {
+            diffusion: Default::default(),
             admission_notification: None,
             count_prompt_only: false,
             // Inert: the generation bounds are native-route fields (#1477).
@@ -3574,6 +3600,7 @@ fn validate_settings_endpoint_exposure(
 /// the returned sizing carries so INT8 is not undercounted (#3153).
 fn prompt_cache_sizing_kv_mode(config: &ServerConfig) -> crate::execution::kv_arch::KvSizing {
     crate::server::kv_mode_for_batch(config.kv_cache_mode, &config.batch_kv_quant)
+        .with_swa_full(config.swa_full)
 }
 
 /// Resolve `--ctx-checkpoints` / `--checkpoint-min-step` against the
@@ -3799,6 +3826,8 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     // default action or, as a container's PID 1, ignoring the signal.
     let _ = crate::server::shutdown::install();
     log_startup_notices(&startup);
+    // The model worker reads it when it plans CUDA memory (#3664).
+    crate::server::memory_plan::install_gpu_memory_utilization(startup.gpu_memory_utilization);
 
     // `--image-model` with no `-m` (#2825): no chat checkpoint exists, so
     // `model_path` is empty. Every consumer of it below is either skipped or
@@ -4049,8 +4078,39 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
             prefill_chunk_size = startup.prefill_chunk_size,
             prefill_chunk_size_contended = startup.prefill_chunk_size_contended,
             max_kv_size = ?startup.max_kv_size,
+            swa_full = startup.swa_full,
             "resolved context and batch geometry (0 = the checkpoint's own trained context)"
         );
+        // Issue #3257: when `--swa-full` is enabled, log both the windowed and
+        // full-size sliding KV estimates at the resolved context length.
+        if startup.swa_full && !startup.model_path.as_os_str().is_empty() {
+            let mut ctx_len = if per_slot > 0 {
+                per_slot as u64
+            } else {
+                crate::execution::memory_estimate::DEFAULT_CTX_LEN
+            };
+            if let Some(max_kv) = startup.max_kv_size.filter(|&n| n > 0) {
+                ctx_len = ctx_len.min(max_kv as u64);
+            }
+            let kv_sizing =
+                crate::server::kv_mode_for_batch(startup.kv_cache_mode, &startup.batch_kv_quant);
+            if let Some(est) = crate::execution::kv_arch::estimate_sliding_kv_from_model_dir(
+                &startup.model_path,
+                ctx_len.max(1),
+                kv_sizing,
+                1,
+            ) {
+                tracing::info!(
+                    ctx_len = ctx_len.max(1),
+                    sliding_windowed_bytes = est.windowed_bytes,
+                    sliding_full_bytes = est.full_bytes,
+                    total_kv_windowed_bytes = est.total_windowed_bytes,
+                    total_kv_full_bytes = est.total_full_bytes,
+                    "{}",
+                    crate::execution::kv_arch::format_swa_full_startup_log(ctx_len.max(1), &est),
+                );
+            }
+        }
     }
 
     if startup.ubatch_size_provided {
@@ -4644,6 +4704,23 @@ async fn serve_with_side_model_workers(
                     Ok(provider) => Some(Arc::new(provider)),
                     Err(err) => {
                         tracing::error!("Failed to load Whisper speech-to-text model: {err}");
+                        None
+                    }
+                }
+            }
+            Ok(crate::models::ModelType::Lfm3Audio) | Ok(crate::models::ModelType::Lfm3Omni) => {
+                tracing::info!(
+                    "Detected LFM3-Audio/Omni checkpoint; loading audio model for \
+                     /v1/audio/transcriptions and /v1/audio/speech"
+                );
+                match crate::server::lfm3_audio_provider::Lfm3AudioProvider::load(
+                    &startup.model_path,
+                    audio_queue_depth,
+                    audio_request_timeout,
+                ) {
+                    Ok(provider) => Some(Arc::new(provider)),
+                    Err(err) => {
+                        tracing::error!("Failed to load LFM3 speech model: {err}");
                         None
                     }
                 }

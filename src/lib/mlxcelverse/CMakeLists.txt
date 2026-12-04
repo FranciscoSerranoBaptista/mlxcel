@@ -158,7 +158,7 @@ function(mlx_apply_source_overlays mlx_source_dir)
   # These are in overlays/cuda/mlx/backend/cuda/ and only compiled for CUDA targets,
   # so they are safe to apply unconditionally (harmless on Metal-only builds).
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda/mlx/backend/cuda")
-    file(GLOB_RECURSE _cuda_patch_files
+    file(GLOB_RECURSE _cuda_patch_files CONFIGURE_DEPENDS
          RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda"
          "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda/mlx/backend/cuda/*")
     foreach(_patch_file ${_cuda_patch_files})
@@ -318,7 +318,7 @@ else()
     #     `)` as ending the declaration, so one there would hide the tag
     #     instead of being read past.
     # Both parsers fail loudly rather than guess when the shape does not hold.
-    GIT_TAG 5a48f9cc2631804ea985c4289e34f0b1e4f66c60)
+    GIT_TAG 6371f1ce724c2b48928fe5e2c32d5d16266d8c45)
 
   # Use FetchContent_Populate + add_subdirectory so we can apply source
   # overlays before the MLX build system processes the files.

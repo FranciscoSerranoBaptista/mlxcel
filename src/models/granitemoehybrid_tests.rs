@@ -291,6 +291,7 @@ fn fused_moe_block() -> GraniteMoeHybridMoE {
 /// `fused_moe_kernels_available()` says both ports exist.
 #[test]
 fn granite_hybrid_fused_kernel_matches_the_gather_path_at_one_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::fused_moe_kernels_available() {
         eprintln!("skipping: this backend has no fused MoE kernel port (#1803)");
         return;
@@ -408,6 +409,7 @@ fn to_f32_vec(a: &mlxcel_core::MlxArray) -> Vec<f32> {
 /// kernel off, instead of the test skipping.
 #[test]
 fn granite_hybrid_fused_arm_routes_one_token_through_the_fused_kernel() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let moe = fused_moe_block();
     let Some((x, fused, _)) = one_token_routing_candidates(&moe) else {
         return;
@@ -423,6 +425,7 @@ fn granite_hybrid_fused_arm_routes_one_token_through_the_fused_kernel() {
 /// forward is exactly the gather computation.
 #[test]
 fn granite_hybrid_gather_arm_routes_one_token_through_the_gather_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let moe = fused_moe_block();
     let Some((x, _, gathered)) = one_token_routing_candidates(&moe) else {
         return;
@@ -440,6 +443,7 @@ fn granite_hybrid_gather_arm_routes_one_token_through_the_gather_path() {
 /// #2245 fix added stays pinned without skipping under either setting.
 #[test]
 fn granite_hybrid_forward_follows_the_fused_moe_gate() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let moe = fused_moe_block();
     let Some((x, fused, gathered)) = one_token_routing_candidates(&moe) else {
         return;
@@ -462,6 +466,7 @@ fn granite_hybrid_forward_follows_the_fused_moe_gate() {
 /// the VLM blind (Granite 4 Vision #541). Runs on the default device.
 #[test]
 fn inject_at_positions_writes_features_into_hidden_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::granitemoehybrid::inject_at_positions;
 
     let (seq, hidden) = (5i32, 4i32);
@@ -706,7 +711,7 @@ fn batching_model_with(
 fn granitemoehybrid_model_owned_batched_multistep() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths(
-        batching_model,
+        || crate::models::pooled_model::Pooled::new(batching_model()),
         &[0, 3],
     );
 }
@@ -716,8 +721,11 @@ fn granitemoehybrid_fresh_and_mixed_recurrent_states_match_solo_rows() {
     use mlxcel_core::generate::LanguageModel;
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mixed in [false, true] {
-        let batched = batching_model();
-        let solo = [batching_model(), batching_model()];
+        let batched = crate::models::pooled_model::Pooled::new(batching_model());
+        let solo = [
+            crate::models::pooled_model::Pooled::new(batching_model()),
+            crate::models::pooled_model::Pooled::new(batching_model()),
+        ];
         let ids = [SequenceId::from_raw(1001), SequenceId::from_raw(1002)];
         let mut caches: Vec<_> = ids
             .iter()
@@ -766,7 +774,7 @@ fn granitemoehybrid_fresh_and_mixed_recurrent_states_match_solo_rows() {
 fn granite_hybrid_nope_native_batch_multistep() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths(
-        || batching_model_with_rope(false),
+        || crate::models::pooled_model::Pooled::new(batching_model_with_rope(false)),
         &[0, 3],
     );
 }

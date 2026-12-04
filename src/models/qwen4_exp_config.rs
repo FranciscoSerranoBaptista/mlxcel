@@ -96,6 +96,12 @@ pub struct Qwen4ExpConfig {
     pub indexer_head_dim: usize,
     #[serde(default = "default_indexer_budget")]
     pub indexer_budget: usize,
+    #[serde(default = "default_true")]
+    pub sparse_attention: bool,
+    #[serde(default = "default_sparse_prefill_min_context")]
+    pub sparse_prefill_min_context: usize,
+    #[serde(default = "default_true")]
+    pub sparse_prefill_fused: bool,
     #[serde(default = "default_indexer_compress_ratio")]
     pub indexer_compress_ratio: usize,
     #[serde(default = "default_output_gate_type")]
@@ -151,6 +157,9 @@ fn default_indexer_kv_heads() -> usize {
 fn default_indexer_head_dim() -> usize {
     128
 }
+fn default_sparse_prefill_min_context() -> usize {
+    32768
+}
 fn default_indexer_budget() -> usize {
     2048
 }
@@ -178,7 +187,7 @@ pub enum Qwen4ExpConfigError {
     )]
     LayerTypesLength { got: usize, expected: usize },
     #[error(
-        "Qwen4-Exp layer_types contains unsupported entries {0:?}; only linear_attention and qwen_sparse_attention (full_attention) are defined"
+        "Qwen4-Exp layer_types contains unsupported entries {0:?}; only linear_attention and qwen_sparse_attention (aliases full_attention and indexed_attention) are defined"
     )]
     UnsupportedLayerTypes(Vec<String>),
     #[error("Qwen4-Exp requires hc_count > 1, got {0}")]
@@ -330,7 +339,7 @@ impl Qwen4ExpConfig {
             kinds
                 .iter()
                 .map(|kind| {
-                    if kind == "full_attention" {
+                    if matches!(kind.as_str(), "full_attention" | "indexed_attention") {
                         QWEN_SPARSE_ATTENTION.to_string()
                     } else {
                         kind.clone()
@@ -809,6 +818,18 @@ impl QuantizationTable {
         Ok(Self { default, overrides })
     }
 
+    /// Give `module` the pair `source` loads at, unless `module` declares its
+    /// own. Used for a `block_inject_weight` split out of a merged
+    /// `input_mix_weight_down` (issue #3767): the checkpoint has no entry for
+    /// the inject, and its rows are packed exactly as the mix-down's were.
+    pub fn inherit(&mut self, module: &str, source: &str) {
+        if !self.overrides.contains_key(module)
+            && let Some(pair) = self.overrides.get(source).copied()
+        {
+            self.overrides.insert(module.to_string(), pair);
+        }
+    }
+
     pub fn for_module(&self, prefix: &str) -> (i32, i32) {
         self.overrides
             .get(prefix)
@@ -818,21 +839,94 @@ impl QuantizationTable {
     }
 }
 
-/// Parse and resolve the text config of a `qwen4_exp` checkpoint.
+/// Whether a text config's `model_type` is the Qwen4-MoE spelling
+/// (`qwen4_moe_text`, or `qwen4_moe` on a flat text-only config).
+fn is_qwen4_moe_text(text: &serde_json::Map<String, Value>) -> bool {
+    text.get("model_type")
+        .and_then(Value::as_str)
+        .is_some_and(|model_type| matches!(model_type, "qwen4_moe" | "qwen4_moe_text"))
+}
+
+/// Apply the defaults `qwen4_moe`'s config class adds in front of
+/// `qwen4_exp`'s (`TextConfig.__post_init__` in
+/// <https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/qwen4_moe/config.py>,
+/// `normalize_rope_parameters` in
+/// <https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/qwen4/config.py>):
+///
+/// * `rope_parameters` keys that are absent take `rope_theta` 10000,
+///   `partial_rotary_factor` 1.0, `mrope_section` `[11, 11, 10]` and
+///   `type` `default` (also spelled `rope_type`);
+/// * an absent or null `output_gate_type` follows `hidden_act`
+///   (`silu` when that is absent too).
+///
+/// A `qwen4_exp` text config is left untouched, so its stricter contract
+/// (all four rope keys required, a null gate refused) still holds.
+///
+/// Used by: [`text_config_from_full`], the embedded MTP head's config
+/// (`Qwen4ExpMtpConfig::from_json`).
+pub(crate) fn normalize_qwen4_moe_text_config(text: &mut Value) {
+    let Some(object) = text.as_object_mut() else {
+        return;
+    };
+    if !is_qwen4_moe_text(object) {
+        return;
+    }
+    let mut rope = match object.get("rope_parameters") {
+        Some(Value::Object(rope)) => rope.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if !rope.contains_key("type") && !rope.contains_key("rope_type") {
+        rope.insert("type".to_string(), Value::from("default"));
+    }
+    rope.entry("rope_theta").or_insert(Value::from(10000.0));
+    rope.entry("partial_rotary_factor")
+        .or_insert(Value::from(1.0));
+    rope.entry("mrope_section")
+        .or_insert(Value::from(vec![11, 11, 10]));
+    object.insert("rope_parameters".to_string(), Value::Object(rope));
+
+    if object.get("output_gate_type").is_none_or(Value::is_null) {
+        let gate = object
+            .get("hidden_act")
+            .and_then(Value::as_str)
+            .unwrap_or("silu")
+            .to_string();
+        object.insert("output_gate_type".to_string(), Value::from(gate));
+    }
+}
+
+/// Parse and resolve the text config of a `qwen4_exp`-family checkpoint.
 ///
 /// `full_config` is the whole `config.json`: the top-level `quantization`
-/// block is inherited when `text_config` carries none.
+/// block is inherited when `text_config` carries none, and a top-level
+/// boolean `tie_word_embeddings` overrides the text config's, as upstream's
+/// `Model.__init__` does
+/// (<https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/qwen4_exp/qwen4_exp.py>).
+/// A flat text-only config (no `text_config`) is read as the text config.
 pub fn text_config_from_full(full_config: &Value) -> Result<ResolvedQwen4ExpConfig, String> {
-    let mut text = full_config
-        .get("text_config")
-        .cloned()
-        .unwrap_or_else(|| full_config.clone());
-    if let Some(object) = text.as_object_mut()
-        && !object.contains_key("quantization")
-        && let Some(quantization) = full_config.get("quantization")
-    {
-        object.insert("quantization".to_string(), quantization.clone());
+    let nested = full_config.get("text_config").is_some_and(Value::is_object);
+    let mut text = if nested {
+        full_config["text_config"].clone()
+    } else {
+        full_config.clone()
+    };
+    if let Some(object) = text.as_object_mut() {
+        if !object.contains_key("quantization")
+            && let Some(quantization) = full_config.get("quantization")
+        {
+            object.insert("quantization".to_string(), quantization.clone());
+        }
+        if nested
+            && let Some(tie) = full_config
+                .get("tie_word_embeddings")
+                .filter(|v| v.is_boolean())
+        {
+            object.insert("tie_word_embeddings".to_string(), tie.clone());
+        }
+        // A flat config's `eos_token_id` may be the generation stop list;
+        // only the nested text config's value is the n-gram reset token.
     }
+    normalize_qwen4_moe_text_config(&mut text);
     let config: Qwen4ExpConfig = serde_json::from_value(text)
         .map_err(|error| format!("Failed to parse Qwen4-Exp text config: {error}"))?;
     config.resolve().map_err(|error| error.to_string())

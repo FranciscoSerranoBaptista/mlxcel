@@ -46,9 +46,13 @@ pub enum OutputKind {
     Embeddings,
     Scores,
     Audio,
+    /// Text and speech on one model (LFM3-Omni).
+    TextAndAudio,
     Boxes,
     DenseMap,
     Mesh,
+    /// Standard 3D Gaussian Splatting points (IDOL's `gaussian.ply`).
+    GaussianSplats,
     Keypoints,
     Masks,
     Image,
@@ -118,9 +122,11 @@ const ALL_OUTPUT_KINDS: &[OutputKind] = &[
     OutputKind::Embeddings,
     OutputKind::Scores,
     OutputKind::Audio,
+    OutputKind::TextAndAudio,
     OutputKind::Boxes,
     OutputKind::DenseMap,
     OutputKind::Mesh,
+    OutputKind::GaussianSplats,
     OutputKind::Keypoints,
     OutputKind::Masks,
     OutputKind::Image,
@@ -179,6 +185,7 @@ const PREDICT: &[Runtime] = &[Runtime::Predict];
 const IMAGE_GENERATE: &[Runtime] = &[Runtime::ImageGenerate];
 
 const TEXT: &[Modality] = &[Modality::Text];
+const TEXT_AUDIO: &[Modality] = &[Modality::Text, Modality::Audio];
 const IMAGE: &[Modality] = &[Modality::Image];
 const AUDIO: &[Modality] = &[Modality::Audio];
 const TEXT_IMAGE: &[Modality] = &[Modality::Text, Modality::Image];
@@ -341,6 +348,25 @@ const STANDALONE_ARCHITECTURE_FAMILIES: &[StandaloneArchitectureFamily] = &[
         kv_modes: KV_FP16,
     },
     StandaloneArchitectureFamily {
+        id: "idol",
+        display_name: "IDOL",
+        category: "dense_prediction",
+        model_types: &["idol"],
+        aliases: EMPTY_KEYS,
+        runtimes: PREDICT,
+        modalities_in: IMAGE,
+        output: OutputKind::GaussianSplats,
+        backends: BackendSupport {
+            metal: BackendStatus::Supported,
+            cuda: BackendStatus::Supported,
+            rocm: ROCM_FIRST_PASS,
+        },
+        tensor_parallel: false,
+        pipeline_parallel: false,
+        drafters: NO_DRAFTERS,
+        kv_modes: KV_FP16,
+    },
+    StandaloneArchitectureFamily {
         id: "moge3",
         display_name: "MoGe3",
         category: "dense_prediction",
@@ -461,6 +487,26 @@ const STANDALONE_ARCHITECTURE_FAMILIES: &[StandaloneArchitectureFamily] = &[
         category: "image generation",
         model_types: &["flux2"],
         aliases: EMPTY_KEYS,
+        runtimes: IMAGE_GENERATE,
+        modalities_in: TEXT_IMAGE,
+        output: OutputKind::Image,
+        backends: BackendSupport {
+            metal: BackendStatus::Partial,
+            cuda: BackendStatus::Supported,
+            rocm: ROCM_FIRST_PASS,
+        },
+        tensor_parallel: false,
+        pipeline_parallel: false,
+        drafters: NO_DRAFTERS,
+        kv_modes: KV_FP16,
+    },
+    // Checked against mlx-vlm on CUDA (GB10) only, so Metal is partial.
+    StandaloneArchitectureFamily {
+        id: "flux3",
+        display_name: "FLUX.3 Image Klein",
+        category: "image generation",
+        model_types: &["flux3"],
+        aliases: &["flux3-klein", "flux3-klein-base", "flux-3-image-klein"],
         runtimes: IMAGE_GENERATE,
         modalities_in: TEXT_IMAGE,
         output: OutputKind::Image,
@@ -676,6 +722,7 @@ const PIPELINE_PARALLEL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Llama4VLM,
     ModelType::Mixtral,
     ModelType::DeepSeekV3,
+    ModelType::DeepSeekV32,
     ModelType::GptOss,
     ModelType::Gemma3,
     ModelType::Gemma4,
@@ -684,7 +731,9 @@ const PIPELINE_PARALLEL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Glm4Moe,
     ModelType::Glm4MoeLite,
     ModelType::GlmMoeDsa,
+    ModelType::Qwen2,
     ModelType::Qwen3,
+    ModelType::Qwen3Moe,
     ModelType::Qwen3Next,
     ModelType::Qwen35,
     ModelType::Qwen35VLM,
@@ -716,12 +765,14 @@ impl ModelType {
             ModelType::Gemma2 => "gemma2",
             ModelType::Gemma3 => "gemma3",
             ModelType::Gemma4 => "gemma4",
+            ModelType::Gear => "gear",
             ModelType::DiffusionGemma => "diffusion_gemma",
             ModelType::Llada2Moe => "llada2_moe",
             ModelType::Gemma3VLM => "gemma3_vlm",
             ModelType::Gemma4VLM => "gemma4_vlm",
             ModelType::Gemma4Unified => "gemma4_unified",
             ModelType::LlavaVLM => "llava_vlm",
+            ModelType::LlavaOnevisionVLM => "llava_onevision",
             ModelType::GraniteVisionVLM => "granite_vision_vlm",
             ModelType::Granite4VisionVLM => "granite4_vision_vlm",
             ModelType::GraniteDoclingVLM => "granite_docling_vlm",
@@ -754,6 +805,7 @@ impl ModelType {
             ModelType::YoutuLLM => "youtu_llm",
             ModelType::YoutuVLM => "youtu_vlm",
             ModelType::InternVLChatVLM => "internvl_chat_vlm",
+            ModelType::InternVLHfVLM => "internvl_hf_vlm",
             ModelType::LlmJpVLM => "llmjp_vlm",
             ModelType::MageVLM => "mage_vlm",
             ModelType::GotOcrVLM => "got_ocr_vlm",
@@ -762,6 +814,7 @@ impl ModelType {
             ModelType::Idefics2 => "idefics2",
             ModelType::MiniCPMOVLM => "minicpmo_vlm",
             ModelType::MiniCPMV46VLM => "minicpmv4_6_vlm",
+            ModelType::MiniCPMV47VLM => "minicpmv4_7_vlm",
             ModelType::MiniCPMOcrVLM => "minicpm_ocr_vlm",
             ModelType::Moondream3VLM => "moondream3_vlm",
             ModelType::Moondream2VLM => "moondream2_vlm",
@@ -797,6 +850,8 @@ impl ModelType {
             ModelType::DeepSeekV32 => "deepseek_v32",
             ModelType::HyV4 => "hy_v4",
             ModelType::DeepSeekV4 => "deepseek_v4",
+            ModelType::DeepSeekV41 => "deepseek_v41",
+            ModelType::DeepSeekV41VLM => "deepseek_v41_vlm",
             ModelType::Xing40 => "xing4_0",
             ModelType::Dots1 => "dots1",
             ModelType::Cohere => "cohere",
@@ -818,6 +873,9 @@ impl ModelType {
             ModelType::MiMoV2VLM => "mimo_v2_vlm",
             ModelType::BailingMoe => "bailing_moe",
             ModelType::BailingMoeLinear => "bailing_moe_linear",
+            ModelType::BailingHybrid => "bailing_hybrid",
+            ModelType::BailingMoeV3 => "bailing_moe_v3",
+            ModelType::Omoikane => "omoikane",
             ModelType::Afmoe => "afmoe",
             ModelType::Arcee => "arcee",
             ModelType::Klear => "klear",
@@ -826,6 +884,7 @@ impl ModelType {
             ModelType::Apertus => "apertus",
             ModelType::SeedOss => "seed_oss",
             ModelType::Granite => "granite",
+            ModelType::GraniteMoe => "granitemoe",
             ModelType::BitNet => "bitnet",
             ModelType::ExaOne => "exaone",
             ModelType::ExaOne4 => "exaone4",
@@ -834,6 +893,7 @@ impl ModelType {
             ModelType::Olmo => "olmo",
             ModelType::Olmo2 => "olmo2",
             ModelType::Olmo3 => "olmo3",
+            ModelType::OlmoHybrid => "olmo_hybrid",
             ModelType::OpenElm => "openelm",
             ModelType::Gpt2 => "gpt2",
             ModelType::GptBigCode => "gpt_bigcode",
@@ -847,6 +907,7 @@ impl ModelType {
             ModelType::Flint => "flint",
             ModelType::Laguna => "laguna",
             ModelType::Limite => "limite",
+            ModelType::Ricursive => "ricursive",
             ModelType::Helium => "helium",
             ModelType::Lille130m => "lille_130m",
             ModelType::K2Horizon => "k2_horizon",
@@ -868,6 +929,9 @@ impl ModelType {
             ModelType::FalconH1 => "falcon_h1",
             ModelType::Lfm2 => "lfm2",
             ModelType::Lfm3 => "lfm3",
+            ModelType::Lfm3VL => "lfm3_vl",
+            ModelType::Lfm3Audio => "lfm3_audio",
+            ModelType::Lfm3Omni => "lfm3_omni",
             ModelType::Lfm2Moe => "lfm2_moe",
             ModelType::Lfm2VL => "lfm2_vl",
             ModelType::Inkling => "inkling",
@@ -902,6 +966,7 @@ impl ModelType {
             ModelType::Gemma3Embedding => "gemma3_embedding",
             ModelType::EmbeddingGemma2 => "embedding_gemma2",
             ModelType::Qwen3Embedding => "qwen3_embedding",
+            ModelType::MistralContrastive => "mistral_contrastive",
             ModelType::Qwen3VLEmbedding => "qwen3_vl_embedding",
             ModelType::Lfm2Embedding => "lfm2_embedding",
             ModelType::Ministral3Embedding => "ministral3_embedding",
@@ -922,6 +987,7 @@ impl ModelType {
             | ModelType::Gemma3Embedding
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
+            | ModelType::MistralContrastive
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -946,6 +1012,7 @@ impl ModelType {
             | ModelType::Gemma3Embedding
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
+            | ModelType::MistralContrastive
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -954,7 +1021,10 @@ impl ModelType {
             | ModelType::ColIdefics3
             | ModelType::ColQwen25 => OutputKind::Embeddings,
             ModelType::SequenceClassifier => OutputKind::Scores,
-            ModelType::Kokoro | ModelType::NemotronVoiceChat => OutputKind::Audio,
+            ModelType::Kokoro | ModelType::NemotronVoiceChat | ModelType::Lfm3Audio => {
+                OutputKind::Audio
+            }
+            ModelType::Lfm3Omni => OutputKind::TextAndAudio,
             _ => OutputKind::Tokens,
         };
         let modalities_in = modalities_for(self);
@@ -1014,6 +1084,7 @@ impl ModelType {
             | ModelType::Gemma3Embedding
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
+            | ModelType::MistralContrastive
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -1027,6 +1098,9 @@ impl ModelType {
             ModelType::NemotronVoiceChat => "speech_to_speech",
             ModelType::DiffusionGemma | ModelType::Llada2Moe => "diffusion",
             ModelType::BailingMoeLinear
+            | ModelType::BailingHybrid
+            | ModelType::BailingMoeV3
+            | ModelType::Omoikane
             | ModelType::KimiLinear
             | ModelType::KimiK3
             | ModelType::KimiK3VLM
@@ -1044,6 +1118,8 @@ impl ModelType {
             | ModelType::FalconH1
             | ModelType::Lfm2
             | ModelType::Lfm3
+            | ModelType::Lfm3VL
+            | ModelType::Lfm3Omni
             | ModelType::Lfm2Moe
             | ModelType::Qwen35
             | ModelType::Plamo2
@@ -1059,6 +1135,7 @@ impl ModelType {
             | ModelType::Mixtral
             | ModelType::Qwen2Moe
             | ModelType::OLMoE
+            | ModelType::GraniteMoe
             | ModelType::Dbrx
             | ModelType::DeepSeek
             | ModelType::DeepSeekV2
@@ -1066,6 +1143,7 @@ impl ModelType {
             | ModelType::DeepSeekV32
             | ModelType::HyV4
             | ModelType::DeepSeekV4
+            | ModelType::DeepSeekV41
             | ModelType::Xing40
             | ModelType::Dots1
             | ModelType::Cohere2Moe
@@ -1185,9 +1263,11 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Qwen3Next => &["qwen3_next", "qwen3next"],
         ModelType::Qwen35 | ModelType::Qwen35VLM => &["qwen3_5", "qwen3_5_text"],
         ModelType::Qwen35Moe | ModelType::Qwen35MoeVLM => &["qwen3_5_moe", "qwen3_5_moe_text"],
-        ModelType::Qwen4ExpVLM => &["qwen4_exp"],
+        // The one alias list every `qwen4_exp` gate shares (issue #3767).
+        ModelType::Qwen4ExpVLM => &mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES,
         ModelType::Qwen2Moe => &["qwen2_moe"],
         ModelType::Gemma => &["gemma"],
+        ModelType::Gear => &["gear"],
         ModelType::Gemma2 => &["gemma2"],
         ModelType::Gemma3 | ModelType::Gemma3VLM => &["gemma3", "gemma3_text"],
         ModelType::Gemma4 | ModelType::Gemma4VLM => &["gemma4", "gemma4_text"],
@@ -1217,6 +1297,9 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::DeepSeekV32 => &["deepseek_v32", "deepseek_v3.2"],
         ModelType::HyV4 => &["hy_v4"],
         ModelType::DeepSeekV4 => &["deepseek_v4"],
+        ModelType::DeepSeekV41 | ModelType::DeepSeekV41VLM => {
+            &["deepseek_v41", "deepseek_v41_text"]
+        }
         ModelType::Xing40 => &["xing4_0"],
         ModelType::Dots1 => &["dots1"],
         ModelType::Cohere => &["cohere"],
@@ -1241,6 +1324,10 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::MiMoV2VLM => &["mimo_v2"],
         ModelType::BailingMoe => &["bailing_moe"],
         ModelType::BailingMoeLinear => &["bailing_moe_linear"],
+        ModelType::BailingHybrid => &["bailing_hybrid"],
+        // Same `model_type` as Ling-2.6-flash; `architectures` selects it.
+        ModelType::BailingMoeV3 => &["bailing_hybrid"],
+        ModelType::Omoikane => &["omoikane"],
         ModelType::Afmoe => &["afmoe"],
         ModelType::Arcee => &["arcee"],
         ModelType::Klear => &["klear"],
@@ -1249,12 +1336,14 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Apertus => &["apertus"],
         ModelType::SeedOss => &["seed_oss"],
         ModelType::Granite => &["granite"],
+        ModelType::GraniteMoe => &["granitemoe"],
         ModelType::ExaOne => &["exaone"],
         ModelType::ExaOne4 => &["exaone4"],
         ModelType::ExaOneMoe => &["exaone_moe"],
         ModelType::Olmo => &["olmo"],
         ModelType::Olmo2 => &["olmo2"],
         ModelType::Olmo3 => &["olmo3"],
+        ModelType::OlmoHybrid => &["olmo_hybrid"],
         ModelType::OpenElm => &["openelm"],
         ModelType::Gpt2 => &["gpt2"],
         ModelType::GptBigCode => &["gpt_bigcode"],
@@ -1272,6 +1361,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Flint => &["flint"],
         ModelType::Laguna => &["laguna"],
         ModelType::Limite => &["limite"],
+        ModelType::Ricursive => &["ricursive"],
         ModelType::MiniCPM => &["minicpm"],
         ModelType::MiniCPM3 => &["minicpm3"],
         ModelType::StableLM => &["stablelm"],
@@ -1286,6 +1376,9 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::FalconH1 => &["falcon_h1"],
         ModelType::Lfm2 => &["lfm2"],
         ModelType::Lfm3 => &["lfm3"],
+        ModelType::Lfm3VL => &["lfm3_vl", "lfm3-vl"],
+        ModelType::Lfm3Audio => &["lfm3_audio"],
+        ModelType::Lfm3Omni => &["lfm3_omni"],
         ModelType::Lfm2VL => &["lfm2_vl", "lfm2-vl"],
         ModelType::Lfm2Moe => &["lfm2_moe"],
         ModelType::Inkling | ModelType::InklingVLM => &["inkling_mm_model", "inkling"],
@@ -1295,9 +1388,11 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Plamo3 => &["plamo3"],
         ModelType::GraniteMoeHybrid => &["granitemoehybrid"],
         ModelType::NemotronH => &["nemotron_h"],
-        ModelType::NemotronHNanoOmniVLM => {
-            &["nemotron_h_nano_omni", "nemotronh_nano_omni_reasoning_v3"]
-        }
+        ModelType::NemotronHNanoOmniVLM => &[
+            "nemotron_h_nano_omni",
+            "nemotronh_nano_omni_reasoning_v3",
+            "nemotron_h_omni",
+        ],
         ModelType::NemotronNAS => &["nemotron-nas"],
         ModelType::Rwkv7 => &["rwkv7"],
         ModelType::Z1t => &["z1t"],
@@ -1330,6 +1425,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::YoutuLLM => &["youtu", "youtu_llm"],
         ModelType::YoutuVLM => &["youtu_vl"],
         ModelType::InternVLChatVLM => &["internvl_chat"],
+        ModelType::InternVLHfVLM => &["internvl"],
         ModelType::LlmJpVLM => &["llmjpvl"],
         ModelType::MageVLM => &["mage_vl", "llava_onevision2"],
         ModelType::GotOcrVLM => &["got"],
@@ -1337,9 +1433,11 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Idefics2 => &["idefics2"],
         ModelType::MiniCPMOVLM => &["minicpmo"],
         ModelType::MiniCPMV46VLM => &["minicpmv4_6"],
+        ModelType::MiniCPMV47VLM => &["minicpmv4_7"],
         ModelType::MiniCPMOcrVLM => &["minicpm_ocr"],
         ModelType::Moondream3VLM => &["moondream3"],
         ModelType::Moondream2VLM => &["moondream2", "moondream1"],
+        ModelType::LlavaOnevisionVLM => &["llava_onevision"],
         ModelType::GraniteVisionVLM => &["granite_vision"],
         ModelType::Granite4VisionVLM => &["granite4_vision"],
         ModelType::GraniteDoclingVLM => &["granite_docling"],
@@ -1370,6 +1468,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Gemma3Embedding => &["gemma3_text", "gemma3"],
         ModelType::EmbeddingGemma2 => &["embedding_gemma2", "embedding_gemma2_text"],
         ModelType::Qwen3Embedding => &["qwen3"],
+        ModelType::MistralContrastive => &["mistral_contrastive"],
         ModelType::Qwen3VLEmbedding => &["qwen3_vl"],
         ModelType::Lfm2Embedding => &["lfm2"],
         ModelType::Ministral3Embedding => &["ministral3"],
@@ -1385,7 +1484,10 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
 fn modalities_for(model_type: ModelType) -> &'static [Modality] {
     match model_type {
         ModelType::Whisper | ModelType::NemotronVoiceChat => AUDIO,
+        ModelType::Lfm3Audio => TEXT_AUDIO,
+        ModelType::Lfm3Omni => TEXT_IMAGE_VIDEO_AUDIO,
         ModelType::EmbeddingGemma2
+        | ModelType::MistralContrastive
         | ModelType::Qwen3VLEmbedding
         | ModelType::LlamaNemotronVLEmbedding
         | ModelType::ColIdefics3
@@ -1802,6 +1904,29 @@ mod tests {
                 "mage-flow-edit-turbo",
             ]
         );
+    }
+
+    /// `mlxcel arch --json` is this registry serialized (issue #3767): the
+    /// `qwen4_exp` family lists `qwen4_moe` beside it, from the one alias
+    /// list every `qwen4_exp` gate shares.
+    #[test]
+    fn qwen4_exp_family_lists_qwen4_moe() {
+        let registry = build_architecture_registry("test");
+        let family = registry
+            .families
+            .iter()
+            .find(|family| family.model_types.contains(&"qwen4_exp"))
+            .expect("the qwen4_exp family is registered");
+        assert_eq!(
+            family.model_types,
+            mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES
+        );
+        let json = serde_json::to_string(&registry).unwrap();
+        assert!(
+            json.contains("\"qwen4_moe\""),
+            "arch --json must list qwen4_moe"
+        );
+        assert!(json.contains("\"qwen4_moe_text\""));
     }
 
     #[test]

@@ -104,7 +104,7 @@ use std::path::Path;
 
 use crate::models::gpt2::{dim_eq, validate_embedding_table};
 use crate::models::switch_layers::{
-    SwitchGLU, fused_moe_enabled, group_mask_scores, moe_weighted_sum,
+    GroupMaskFill, SwitchGLU, fused_moe_enabled, group_mask_scores_with_fill, moe_weighted_sum,
 };
 
 // Configuration.
@@ -1070,12 +1070,32 @@ fn validate_stacked_experts(
 /// because `stack_individual_experts` gathers contiguously from 0 until the first
 /// gap and would otherwise register a short stack that the router can index past.
 fn validate_experts(weights: &WeightMap, args: &ModelArgs, mlp_prefix: &str) -> Result<(), String> {
-    let num_experts = args.num_experts();
-    let hidden = args.hidden_size;
-    let moe_intermediate = args.moe_intermediate_size();
-    let group_size = args.group_size();
-    let bits = args.bits();
+    validate_routed_experts(
+        weights,
+        mlp_prefix,
+        args.num_experts(),
+        args.hidden_size,
+        args.moe_intermediate_size(),
+        args.group_size(),
+        args.bits(),
+    )
+}
 
+/// [`validate_experts`] on scalar sizes, for a family whose config is not this
+/// module's [`ModelArgs`]. Same two layouts, same per-index probe for the
+/// per-expert form; `num_experts` bounds that probe, so the caller must have
+/// bounded it in its own config validation.
+///
+/// Used by: BailingMoe ([`validate_experts`]), BailingMoeV3 (`validate_weights`).
+pub(crate) fn validate_routed_experts(
+    weights: &WeightMap,
+    mlp_prefix: &str,
+    num_experts: usize,
+    hidden: usize,
+    moe_intermediate: usize,
+    group_size: i32,
+    bits: i32,
+) -> Result<(), String> {
     for (leaf, out_features, in_features) in [
         ("gate_proj", moe_intermediate, hidden),
         ("up_proj", moe_intermediate, hidden),
@@ -1121,6 +1141,8 @@ fn validate_experts(weights: &WeightMap, args: &ModelArgs, mlp_prefix: &str) -> 
 ///
 /// Returns the prefix without the `.weight` suffix, ready for
 /// `UnifiedLinear::from_weights`.
+///
+/// Used by: BailingMoe, BailingMoeLinear, Bailing Hybrid, BailingMoeV3.
 pub fn router_prefix(weights: &WeightMap, mlp_prefix: &str) -> Result<String, String> {
     router_prefix_named(weights, mlp_prefix, "gate")
 }
@@ -1397,12 +1419,22 @@ pub struct BailingMoeGate {
     pub topk_group: i32,
     pub routed_scaling_factor: f32,
     pub norm_topk_prob: bool,
+    /// Apply enabled probability normalization even for a single selected expert.
+    pub normalize_top1: bool,
     pub score_function: ScoreFunction,
+    /// Fill for experts in a group the grouped-routing mask drops. Upstream
+    /// `bailing_moe` / `bailing_moe_linear` use [`GroupMaskFill::Zero`];
+    /// `bailing_hybrid` needs [`GroupMaskFill::NegInf`] because its
+    /// `expert_bias` can make a kept score negative.
+    pub group_mask_fill: GroupMaskFill,
 }
 
 impl BailingMoeGate {
     /// Returns `(expert_indices, expert_weights)` for a `[n_tokens, hidden]`
     /// input.
+    ///
+    /// Used by: BailingMoe, BailingMoeLinear, Bailing Hybrid, BailingMoeV3, MingImage,
+    /// Omoikane.
     ///
     /// The ordering below is upstream's, and three steps of it are load-bearing
     /// in ways nothing downstream can detect:
@@ -1412,8 +1444,9 @@ impl BailingMoeGate {
     ///    and the returned weights are gathered from `orig_scores`. Gathering
     ///    from the biased scores instead leaves the output finite and plausible
     ///    while misweighting every routed contribution.
-    /// 2. **`norm_topk_prob` is conditional and has an epsilon.** Upstream
-    ///    normalizes only when `top_k > 1`, and divides by
+    /// 2. **`norm_topk_prob` is conditional and has an epsilon.**
+    ///    Bailing normalizes only when `top_k > 1`; Omoikane also normalizes top-1.
+    ///    Both divide by
     ///    `scores.sum(-1) + 1e-20` rather than a bare sum.
     /// 3. **The whole computation runs in float32** and is cast back to the
     ///    router logits' own dtype only at the very end, after normalization and
@@ -1438,7 +1471,12 @@ impl BailingMoeGate {
             None => mlxcel_core::copy(&orig_scores),
         };
         let selection = if self.n_group > 1 {
-            group_mask_scores(&selection, self.n_group, self.topk_group)
+            group_mask_scores_with_fill(
+                &selection,
+                self.n_group,
+                self.topk_group,
+                self.group_mask_fill,
+            )
         } else {
             selection
         };
@@ -1456,7 +1494,7 @@ impl BailingMoeGate {
         // Weights from the UNBIASED, unmasked scores.
         let scores = mlxcel_core::take_along_axis(&orig_scores, &indices, -1);
 
-        let scores = if self.top_k > 1 && self.norm_topk_prob {
+        let scores = if self.norm_topk_prob && (self.top_k > 1 || self.normalize_top1) {
             let sum = mlxcel_core::sum_axis(&scores, -1, true);
             let eps = mlxcel_core::full_f32(&[1], 1e-20, mlxcel_core::dtype::FLOAT32);
             let denominator = mlxcel_core::add(&sum, &eps);
@@ -1533,7 +1571,9 @@ impl BailingMoeGate {
             topk_group: i32::try_from(args.topk_group).unwrap_or(i32::MAX),
             routed_scaling_factor: args.routed_scaling_factor,
             norm_topk_prob: args.norm_topk_prob,
+            normalize_top1: false,
             score_function: args.score_function(),
+            group_mask_fill: GroupMaskFill::Zero,
         })
     }
 }

@@ -57,7 +57,9 @@ use super::chat::{
     build_generate_options_with_live, build_prompt_cache_request_context,
     is_prompt_primed_open_thinking,
 };
-use super::responses::{count_reasoning_tokens, persist_response};
+use super::responses::{
+    count_reasoning_tokens, persist_response, split_reasoning, tool_parse_error,
+};
 use super::responses_auto_compact::{
     AutoCompaction, cap_output_tokens, clamp_reasoning_budget, final_status,
     mark_incomplete_output, prepend_compaction_item, send_compaction_events, stopped_at_limit,
@@ -70,8 +72,8 @@ use super::responses_auto_compact::{
 ///
 /// Terminal outcomes, as [`drive_response_run`] reports them:
 /// - A finished generation (also a cancel during generation): `record_terminal`
-///   with the final response, then `response.completed` or
-///   `response.incomplete`.
+///   with the final response, then `response.completed`, `response.incomplete`,
+///   or `response.failed` if no attempted tool call decoded.
 /// - A cancel acknowledged before the first token: `record_terminal` with a
 ///   `cancelled` response whose `output` is empty, then `response.completed`.
 ///   The turn produced no output, so nothing is appended to a conversation.
@@ -176,7 +178,7 @@ pub(crate) async fn prepare_generation(
         &render_request,
         live.chat_template_kwargs.as_ref(),
         prompt_cache_enabled,
-        state.should_render_history_boundary_snapshot(),
+        state.history_boundary_render(),
         state.prefill_assistant(),
         &state.thinking_markers,
         &state.video_dir_allowlist,
@@ -838,14 +840,20 @@ pub(crate) fn drive_response_run(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let mut parsed_tools = if parse_tools {
-        Some(tool_calls::parse_tool_calls_with_context(
-            &full_raw,
+    let complete_prefix = parse_tools
+        .then(|| tool_calls::inkling_output_at_limit(&full_raw, &result.finish_reason))
+        .flatten();
+    let parse_text = complete_prefix.unwrap_or(&full_raw);
+    let at_limit = stopped_at_limit(auto.as_ref(), &result.finish_reason, parse_tools);
+    let (mut parsed_tools, origins) = if parse_tools {
+        let (parsed, origins) = tool_calls::parse_tool_calls_for_stream(
+            parse_text,
             tools_for_parser.as_deref(),
             primed_open_thinking,
-        ))
+        );
+        (Some(parsed), origins)
     } else {
-        None
+        (None, Vec::new())
     };
 
     let mut em = emitter_for_callback.lock().expect("emitter mutex");
@@ -904,7 +912,7 @@ pub(crate) fn drive_response_run(
         );
         // A `context_management` reply cut off at its output limit
         // (issue #2397).
-        if stopped_at_limit(auto.as_ref(), &result.finish_reason) {
+        if at_limit {
             message.status = ResponseItemStatus::Incomplete;
         }
         let msg_item = ResponseOutputItem::Message(message);
@@ -928,7 +936,8 @@ pub(crate) fn drive_response_run(
     // Remember the streamed `reasoning` item for a follow-up that echoes
     // only the message item (#2118), from exactly the text the stream
     // delivered. Skipped for a tool-calling turn, as above.
-    if !parsed_tools.as_ref().is_some_and(|p| p.has_tool_calls()) {
+    let error = tool_parse_error(parsed_tools.as_ref(), &result.finish_reason);
+    if error.is_none() && !parsed_tools.as_ref().is_some_and(|p| p.has_tool_calls()) {
         crate::server::reasoning_echo::record_reply(
             &state,
             echo_scope.as_ref(),
@@ -944,7 +953,13 @@ pub(crate) fn drive_response_run(
     if let (Some(parsed), Some(tool_stream)) = (parsed_tools.as_mut(), tool_stream.as_ref())
         && let Ok(tool_stream) = tool_stream.lock()
     {
-        for event in tool_stream.finish(&mut parsed.tool_calls, &mut em, &response_id) {
+        for event in tool_stream.finish(
+            &mut parsed.tool_calls,
+            &origins,
+            &mut em,
+            &response_id,
+            complete_prefix.is_some(),
+        ) {
             events.emit(&event);
         }
     }
@@ -960,12 +975,22 @@ pub(crate) fn drive_response_run(
     // alone would record it as `completed` and contradict the cancel
     // reply. An acknowledged cancel wins even over a natural finish: the
     // client was already told `cancelled`.
-    let (status, incomplete_reason) =
-        if cancel_acknowledged || cancelled_for_status.load(Ordering::Relaxed) {
-            (ResponseStatus::Cancelled, None)
-        } else {
-            final_status(auto.as_ref(), &result.finish_reason)
-        };
+    let cancelled = cancel_acknowledged || cancelled_for_status.load(Ordering::Relaxed);
+    let error = if cancelled { None } else { error };
+    let (status, incomplete_reason) = if cancelled {
+        (ResponseStatus::Cancelled, None)
+    } else if error.is_some() {
+        (ResponseStatus::Failed, None)
+    } else {
+        final_status(at_limit)
+    };
+    // Streamed deltas are provisional. A failed object's text must come
+    // from the parser, which removed the rejected regions.
+    let message_text = if status == ResponseStatus::Failed {
+        split_reasoning(parse_text, parsed_tools.as_ref(), primed_open_thinking).0
+    } else {
+        message_text
+    };
     let mut final_response = build_response_object(OutboundContext {
         response_id: response_id.clone(),
         model_id,
@@ -984,7 +1009,7 @@ pub(crate) fn drive_response_run(
         parsed_tool_calls: parsed_tools.as_ref(),
         max_tool_calls: request.max_tool_calls,
         request: &request,
-        error: None,
+        error,
         incomplete_reason,
         finish_reason: result.finish_reason.clone(),
     });
@@ -994,7 +1019,7 @@ pub(crate) fn drive_response_run(
     // (and the stored copy `previous_response_id` reads) lists exactly
     // the items the stream delivered: same ids, order, `output_index`
     // and content, with the parsed arguments the `.done` events carried.
-    if tool_stream.is_some() {
+    if tool_stream.is_some() && status != ResponseStatus::Failed {
         let streamed = events.streamed_output();
         if !streamed.is_empty() {
             final_response.output_text = streamed_output_text(&streamed);
@@ -1016,6 +1041,10 @@ pub(crate) fn drive_response_run(
     // stream ends with `response.completed` and `status: cancelled`.
     let seq = em.next_seq();
     events.emit(&match status {
+        ResponseStatus::Failed => ResponseStreamEvent::Failed {
+            sequence_number: seq,
+            response: final_response,
+        },
         ResponseStatus::Incomplete => ResponseStreamEvent::Incomplete {
             sequence_number: seq,
             response: final_response,

@@ -130,6 +130,7 @@ fn assert_restored_matches_cold(model: &Qwen4ExpModel, prompt: &[i32]) {
 /// blocks, a prompt ending mid-block, and a prompt containing EOS.
 #[test]
 fn restored_sequences_match_cold_prefill_bit_for_bit() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let dense = DENSE_THROUGH - 1;
     assert!(
@@ -168,6 +169,7 @@ fn differs_from_cold(model: &Qwen4ExpModel, prompt: &[i32], parts: SnapshotParts
 /// after the restore, which the cold-prefill comparison catches.
 #[test]
 fn omitting_the_ngram_contexts_makes_the_comparison_fail() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let parts = SnapshotParts {
         ple_contexts: false,
@@ -186,6 +188,7 @@ fn omitting_the_ngram_contexts_makes_the_comparison_fail() {
 /// as they stand, which is what shows the logit comparison covers this state.
 #[test]
 fn block_keys_are_compared_and_omitted_ones_are_recomputed_to_the_same_bits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let prompt = tokens(36);
     let snapshot = snapshot_of(&model, &prompt, SnapshotParts::ALL);
@@ -343,28 +346,36 @@ fn a_snapshot_under_another_kv_mode_is_refused_by_name() {
 /// the claimed length the state is restorable and equal to a cold run.
 #[test]
 fn a_speculative_tail_is_refused_and_a_committed_one_snapshots_like_cold() {
-    let model = tiny_model(&fixture("model"));
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let pooled = crate::models::pooled_model::Pooled::new(tiny_model(&fixture("model")));
     let seq = SequenceId::from_raw(11);
-    model.prepare_sequence_state(seq);
+    pooled.prepare_sequence_state(seq);
     let prompt = tokens(30);
     let block = [5, 9, 21];
-    let _ = model.forward_prefill_with_streams_for_sequence(&ids(&prompt), Some(seq), prompt.len());
-    let _ = model.forward_speculative_for_sequence(&ids(&block), Some(seq));
+    pooled.with_layer_state_mut(seq, |state| {
+        let _ = pooled.forward_prefill_with_streams_for_sequence(
+            &ids(&prompt),
+            Some(seq),
+            Some(state),
+            prompt.len(),
+        );
+        let _ = pooled.forward_speculative_for_sequence(&ids(&block), Some(seq), Some(state));
+    });
 
     assert!(
-        model.sequence_snapshot(seq, prompt.len()).is_none(),
+        pooled.snapshot_sequence_state(seq, prompt.len()).is_none(),
         "the unrewound tail must not be stored under the shorter prefix"
     );
-    let committed = model
-        .sequence_snapshot(seq, prompt.len() + block.len())
+    let committed = pooled
+        .snapshot_sequence_state(seq, prompt.len() + block.len())
         .expect("every appended position is claimed");
 
     let mut whole = prompt.clone();
     whole.extend_from_slice(&block);
     let probes = decode_tokens();
-    let cold_logits = decode_all(&model, &mut cold_caches(&model, &whole), &probes);
-    let mut restored = model.restore_snapshot_caches(&committed).expect("restore");
-    let restored_logits = decode_all(&model, &mut restored, &probes);
+    let cold_logits = decode_all(&pooled, &mut cold_caches(&pooled, &whole), &probes);
+    let mut restored = pooled.restore_snapshot_caches(&committed).expect("restore");
+    let restored_logits = decode_all(&pooled, &mut restored, &probes);
     // Same bits up to the kernel a block forward uses for its tail: the
     // assertion that matters is agreement with the cold run on every token.
     for (step, (cold, warm)) in cold_logits.iter().zip(&restored_logits).enumerate() {
@@ -378,7 +389,7 @@ fn a_speculative_tail_is_refused_and_a_committed_one_snapshots_like_cold() {
         }
     }
 
-    model.release_sequence_state_by_id(seq);
+    pooled.release_sequence_state_by_id(seq);
 }
 
 /// A restore starts the sequence with an empty rollback log, so a rewind
@@ -386,42 +397,138 @@ fn a_speculative_tail_is_refused_and_a_committed_one_snapshots_like_cold() {
 /// capture.
 #[test]
 fn a_restored_sequence_refuses_a_rewind_past_the_restore_point() {
-    let model = tiny_model(&fixture("model"));
+    let pooled = crate::models::pooled_model::Pooled::new(tiny_model(&fixture("model")));
     let seq = SequenceId::from_raw(21);
-    model.prepare_sequence_state(seq);
+    pooled.prepare_sequence_state(seq);
     let prompt = tokens(24);
-    let snapshot = snapshot_of(&model, &prompt, SnapshotParts::ALL);
-    model
+    let snapshot = snapshot_of(&pooled, &prompt, SnapshotParts::ALL);
+    pooled
         .restore_sequence_state(seq, &snapshot)
         .expect("restore");
-    let error = model
+    let error = pooled
         .rewind_decode_appends(seq, 1)
         .expect_err("nothing to rewind");
     assert!(error.contains("rewind"), "unexpected rewind error: {error}");
-    model.release_sequence_state_by_id(seq);
+    pooled.release_sequence_state_by_id(seq);
 }
 
 /// Decision for image and video requests: reuse is declined. A sequence
 /// holding image or video MRoPE state does not snapshot.
 #[test]
 fn a_sequence_with_media_positions_declines_the_snapshot() {
-    let model = tiny_model(&fixture("model"));
+    let pooled = crate::models::pooled_model::Pooled::new(tiny_model(&fixture("model")));
     let seq = SequenceId::from_raw(31);
-    model.prepare_sequence_state(seq);
+    pooled.prepare_sequence_state(seq);
     let prompt = tokens(24);
-    let _ = model.forward_prefill_with_streams_for_sequence(&ids(&prompt), Some(seq), prompt.len());
+    pooled.with_layer_state_mut(seq, |state| {
+        let _ = pooled.forward_prefill_with_streams_for_sequence(
+            &ids(&prompt),
+            Some(seq),
+            Some(state),
+            prompt.len(),
+        );
+    });
     assert!(
-        model.sequence_snapshot(seq, prompt.len()).is_some(),
+        pooled.snapshot_sequence_state(seq, prompt.len()).is_some(),
         "the text-only sequence snapshots"
     );
     let positions = mlxcel_core::zeros(&[3, 1, 24], dtype::INT32);
-    model.set_mrope_state(positions, 0);
-    model.bind_mrope_state_to_sequence(seq);
+    pooled.set_mrope_state(positions, 0);
+    pooled.bind_mrope_state_to_sequence(seq);
     assert!(
-        model.sequence_snapshot(seq, prompt.len()).is_none(),
+        pooled.snapshot_sequence_state(seq, prompt.len()).is_none(),
         "the media sequence must not snapshot"
     );
-    model.release_sequence_state_by_id(seq);
+    pooled.release_sequence_state_by_id(seq);
+}
+
+/// Issue #3327: generic scheduler-owned snapshot matches the model-owned
+/// encoder tensor-for-tensor, round-trips 16 decode steps bit-exact, and
+/// rebuilds from a turn-boundary checkpoint through `Pooled`.
+#[test]
+fn generic_scheduler_owned_snapshot_matches_encoder_and_round_trips_16_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let pooled = crate::models::pooled_model::Pooled::new(tiny_model(&fixture("model")));
+    assert_eq!(
+        pooled.sequence_state_layout().backend,
+        mlxcel_core::cache::SequenceStateBackend::SchedulerOwned
+    );
+    let prompt = tokens(30);
+    let decode16: Vec<i32> = (0..16).map(|i| ((i * 7 + 3) % 23) + 2).collect();
+
+    // Fixed partition: prefill 18, then 12.
+    let seq_cold = SequenceId::from_raw(33271);
+    let seq_src = SequenceId::from_raw(33272);
+    let seq_dst = SequenceId::from_raw(33273);
+    let seq_ckpt = SequenceId::from_raw(33274);
+    for seq in [seq_cold, seq_src, seq_dst, seq_ckpt] {
+        pooled.prepare_sequence_state(seq);
+    }
+
+    // Cold run with partition [18, 12] + 16 decode steps.
+    let _ = pooled.forward_with_sequence_id(&ids(&prompt[..18]), Some(seq_cold), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&ids(&prompt[18..]), Some(seq_cold), &mut [], None);
+    let cold_logits: Vec<_> = decode16
+        .iter()
+        .map(|&tok| pooled.forward_with_sequence_id(&ids(&[tok]), Some(seq_cold), &mut [], None))
+        .collect();
+
+    // Source sequence: prefill [18], capture checkpoint, prefill [12], capture donor.
+    let _ = pooled.forward_with_sequence_id(&ids(&prompt[..18]), Some(seq_src), &mut [], None);
+    let snap18 = pooled.snapshot_sequence_state(seq_src, 18).expect("snap18");
+    let ckpt18 = pooled
+        .state_checkpoint_from_snapshot(&snap18)
+        .expect("ckpt18");
+    let _ = pooled.forward_with_sequence_id(&ids(&prompt[18..]), Some(seq_src), &mut [], None);
+    let snap30 = pooled.snapshot_sequence_state(seq_src, 30).expect("snap30");
+
+    // Compare generic snapshot against model-owned encoder tensor-for-tensor.
+    let mut legacy = pooled.make_internal_caches();
+    let _ = pooled.forward_hidden(&ids(&prompt[..18]), None, &mut legacy, None);
+    let _ = pooled.forward_hidden(&ids(&prompt[18..]), None, &mut legacy, None);
+    let legacy_snap30 = pooled
+        .capture_snapshot(&legacy, 30, SnapshotParts::ALL)
+        .expect("legacy capture");
+    let got_names: Vec<&str> = snap30.tensor_names().collect();
+    let want_names: Vec<&str> = legacy_snap30.tensor_names().collect();
+    assert_eq!(
+        got_names, want_names,
+        "tensor names must match legacy encoder"
+    );
+    for name in &want_names {
+        let a = snap30.tensor(name).expect("got tensor");
+        let b = legacy_snap30.tensor(name).expect("want tensor");
+        assert!(identical(a, b), "tensor {name} differs from legacy encoder");
+    }
+
+    // Restore whole snapshot into fresh pool sequence and decode 16 tokens bit-exact.
+    pooled
+        .restore_sequence_state(seq_dst, &snap30)
+        .expect("restore snap30");
+    for (step, (&tok, cold)) in decode16.iter().zip(&cold_logits).enumerate() {
+        let warm = pooled.forward_with_sequence_id(&ids(&[tok]), Some(seq_dst), &mut [], None);
+        assert!(
+            identical(cold, &warm),
+            "whole-restore decode step {step} differs"
+        );
+    }
+
+    // Restore from checkpoint at 18 over donor at 30, then prefill [18..] and decode 16 tokens.
+    pooled
+        .restore_sequence_state_from_checkpoint(seq_ckpt, &ckpt18, &snap30)
+        .expect("restore ckpt18");
+    let _ = pooled.forward_with_sequence_id(&ids(&prompt[18..]), Some(seq_ckpt), &mut [], None);
+    for (step, (&tok, cold)) in decode16.iter().zip(&cold_logits).enumerate() {
+        let warm = pooled.forward_with_sequence_id(&ids(&[tok]), Some(seq_ckpt), &mut [], None);
+        assert!(
+            identical(cold, &warm),
+            "checkpoint-restore decode step {step} differs"
+        );
+    }
+
+    for seq in [seq_cold, seq_src, seq_dst, seq_ckpt] {
+        pooled.release_sequence_state_by_id(seq);
+    }
 }
 
 /// A row store that delegates to another and asks for gather-ahead, standing
@@ -449,6 +556,7 @@ impl crate::models::qwen4_exp::ple_storage::PleRowStore for CountingStore {
 /// it restores to the same decode under another, and it stores no row data.
 #[test]
 fn a_snapshot_restores_identically_over_another_row_store() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut model = tiny_model(&fixture("model"));
     let lookups = std::rc::Rc::new(std::cell::Cell::new(0));
     let prompt = tokens(36);
@@ -521,6 +629,7 @@ fn snapshots_keep_every_tensor_at_its_stored_dtype() {
 /// agrees to rounding, as any two chunkings of this model do.
 #[test]
 fn a_multi_token_suffix_after_a_mid_block_restore_matches_a_cold_split() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     for boundary in [37_usize, 38, 39, 41] {
         let whole = tokens(boundary + 9);
@@ -565,6 +674,7 @@ fn a_multi_token_suffix_after_a_mid_block_restore_matches_a_cold_split() {
 /// through a shared buffer.
 #[test]
 fn a_snapshot_is_unaffected_by_the_donor_continuing() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let prompt = tokens(30);
     let probes = decode_tokens();
@@ -599,6 +709,7 @@ fn a_snapshot_is_unaffected_by_the_donor_continuing() {
 /// rounding, which is the partition effect #2974 measured on the real model.
 #[test]
 fn a_chained_restore_matches_a_cold_run_of_the_same_partition() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let probes = decode_tokens();
     for (a, b, n) in [(22_usize, 38_usize, 55_usize), (24, 40, 56), (10, 18, 47)] {
