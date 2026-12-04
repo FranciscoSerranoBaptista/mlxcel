@@ -25,6 +25,7 @@ use super::{
     deepseekocr_clip_config, deepseekocr_language_args, unlimited_ocr_clip_config,
     unlimited_ocr_sliding_window,
 };
+use crate::vision::encoders::deepseekocr_clip::ClipConfig;
 use serde_json::{Value, json};
 
 /// The `family` labels the three loaders in this module pass to
@@ -244,19 +245,88 @@ fn unlimited_ocr_window_falls_back_and_clamps() {
 /// so the loader hardcodes it the way upstream does.
 #[test]
 fn unlimited_ocr_clip_uses_layer_norm_eps_1e5() {
-    let config = unlimited_ocr_clip_config();
+    let config = unlimited_ocr_clip_config(&json!({"vision_config": {}}));
     assert_eq!(config.layer_norm_eps, 1e-5);
-    // Only the eps differs from the DeepSeek-OCR encoder.
-    let base = deepseekocr_clip_config();
+    // The geometry is the DeepSeek-OCR encoder's.
+    let base = deepseekocr_clip_config(&json!({}));
     assert_eq!(config.hidden_size, base.hidden_size);
     assert_eq!(config.num_heads, base.num_heads);
     assert_eq!(config.num_layers, base.num_layers);
     assert_eq!(config.pos_grid, base.pos_grid);
 }
 
-/// DeepSeek-OCR keeps its CLIP encoder layers at eps 1e-6 (mlx-vlm
-/// `deepseekocr/config.py`).
+/// DeepSeek-OCR's CLIP encoder layers normalize at eps 1e-5: the checkpoint's
+/// `deepencoder.py` sets `layernorm_epsilon = 1e-5`, mlx-vlm's
+/// `deepseekocr/config.py` defaults to it since c6a0d788
+/// (`test_deepseek_ocr_clip_norm_default`), and `config.json` declares none.
+/// The `ClipConfig` default carries the same value, so the encoder parity test
+/// that builds from it runs what the loader runs.
 #[test]
-fn deepseekocr_clip_keeps_layer_norm_eps_1e6() {
-    assert_eq!(deepseekocr_clip_config().layer_norm_eps, 1e-6);
+fn deepseekocr_clip_uses_layer_norm_eps_1e5() {
+    // The shape of the released `mlx-community/DeepSeek-OCR-4bit`
+    // `vision_config`: no `layer_norm_eps` key.
+    let released = json!({"vision_config": {
+        "model_name": "deeplip_b_l",
+        "model_type": "vision",
+        "width": {"clip-l-14-224": {"heads": 16, "layers": 24, "width": 1024}},
+    }});
+    assert_eq!(deepseekocr_clip_config(&released).layer_norm_eps, 1e-5);
+    assert_eq!(deepseekocr_clip_config(&json!({})).layer_norm_eps, 1e-5);
+    assert_eq!(ClipConfig::default().layer_norm_eps, 1e-5);
+}
+
+/// A declared `vision_config.layer_norm_eps` overrides the default for both
+/// loaders, as mlx-vlm's `VisionConfig.from_dict` does; a value that is not a
+/// positive finite number falls back to the default.
+#[test]
+fn clip_layer_norm_eps_follows_declared_vision_config() {
+    let declared = json!({"vision_config": {"layer_norm_eps": 1e-6}});
+    assert_eq!(deepseekocr_clip_config(&declared).layer_norm_eps, 1e-6);
+    assert_eq!(unlimited_ocr_clip_config(&declared).layer_norm_eps, 1e-6);
+    for bad in [json!(0.0), json!(-1e-5), json!("1e-6"), json!(null)] {
+        let config = json!({"vision_config": {"layer_norm_eps": bad}});
+        assert_eq!(deepseekocr_clip_config(&config).layer_norm_eps, 1e-5);
+        assert_eq!(unlimited_ocr_clip_config(&config).layer_norm_eps, 1e-5);
+    }
+}
+
+#[test]
+fn unlimited_ocr2_config_selects_dash_and_16_tiles() {
+    use super::{DeepSeekOcrProcessor, is_dash_config};
+
+    let mut full = full_config(None, None);
+    assert!(!is_dash_config(&full));
+    // The current v1 processor follows upstream's max_crops of 32.
+    assert_eq!(DeepSeekOcrProcessor::unlimited_ocr(&full).max_tiles, 32);
+    let sparse =
+        json!({"training_stage": "dash", "use_sparse_attention": true, "dash_stage0": "head_cls"});
+    full["language_config"]["sparse_attention_config"] = sparse.clone();
+    assert!(is_dash_config(&full));
+    assert_eq!(DeepSeekOcrProcessor::unlimited_ocr(&full).max_tiles, 16);
+
+    // The top-level config takes precedence over the nested fallback.
+    full["sparse_attention_config"] = json!({"training_stage": "sft"});
+    assert!(!is_dash_config(&full));
+    full["sparse_attention_config"] = sparse;
+    assert!(is_dash_config(&full));
+    assert_eq!(DeepSeekOcrProcessor::unlimited_ocr(&full).max_tiles, 16);
+}
+
+#[test]
+fn dash_stage0_other_than_head_cls_is_rejected() {
+    let mut full = full_config(None, None);
+    full["sparse_attention_config"] = json!({"training_stage": "dash", "dash_stage0": "indexer"});
+    let err = super::DashParams::from_config(&full, 12, 128).unwrap_err();
+    assert!(err.contains("dash_stage0"), "{err}");
+}
+
+#[test]
+fn unlimited_ocr2_missing_router_weight_names_the_layer_and_key() {
+    let err = super::load_dash_router(&super::WeightMap::new(), 3, 128, 1280, (64, 4))
+        .err()
+        .expect("a missing DASH router is a load error");
+    assert!(
+        err.to_string()
+            .contains("model.layers.3.self_attn.dash_router.q_proj.weight")
+    );
 }

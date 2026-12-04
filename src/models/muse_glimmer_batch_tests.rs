@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use super::*;
-use mlxcel_core::cache::{SequenceId, SequenceStateBackend};
+use crate::models::pooled_model::Pooled;
+use mlxcel_core::cache::{LayerState, SequenceId, SequenceStateBackend};
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::KVCache;
 
-fn build_wrapper(config: &MuseGlimmerTextConfig) -> MuseGlimmerTextWrapper {
+fn build_wrapper(config: &MuseGlimmerTextConfig) -> Pooled<MuseGlimmerTextWrapper> {
     let weights = synthetic_weights(config);
     let model = MuseGlimmerTextModel::from_weights(
         &weights,
@@ -28,7 +29,7 @@ fn build_wrapper(config: &MuseGlimmerTextConfig) -> MuseGlimmerTextWrapper {
         vec![200092, 200091, 200018],
     )
     .expect("synthetic Muse weights should build");
-    MuseGlimmerTextWrapper::new(model)
+    Pooled::new(MuseGlimmerTextWrapper::new(model))
 }
 
 fn input(tokens: &[i32]) -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
@@ -63,10 +64,24 @@ fn assert_close(left: &[f32], right: &[f32]) {
     }
 }
 
-fn cache_offsets(wrapper: &MuseGlimmerTextWrapper, seq_id: SequenceId) -> Vec<(bool, i32, i32)> {
-    wrapper
-        .sequence_cache_summaries(seq_id)
-        .expect("sequence cache summary should exist")
+fn cache_offsets(
+    wrapper: &Pooled<MuseGlimmerTextWrapper>,
+    seq_id: SequenceId,
+) -> Vec<(bool, i32, i32)> {
+    wrapper.with_layer_state(seq_id, |state| {
+        state
+            .iter()
+            .map(|layer| match layer {
+                LayerState::Kv(cache) => (false, cache.offset, cache.live_len()),
+                LayerState::Rotating(cache) => (
+                    true,
+                    cache.offset,
+                    cache.offset.min(cache.snapshot_state().max_size),
+                ),
+                other => panic!("unexpected layer state: {}", other.storage_name()),
+            })
+            .collect()
+    })
 }
 
 #[test]
@@ -74,8 +89,8 @@ fn muse_batching_advertises_model_owned_sequence_state() {
     let wrapper = build_wrapper(&test_config());
     let layout = wrapper.sequence_state_layout();
     assert!(wrapper.supports_batching());
-    assert!(!wrapper.supports_padded_prefill());
-    assert_eq!(layout.backend, SequenceStateBackend::ModelOwned);
+    assert!(wrapper.supports_padded_prefill());
+    assert_eq!(layout.backend, SequenceStateBackend::SchedulerOwned);
     assert_eq!(layout.num_layers, 2);
     assert!(wrapper.make_caches().is_empty());
 }
@@ -113,6 +128,7 @@ fn mixed_cache_boundaries_keep_sliding_rotating_and_full_growing() {
 
 #[test]
 fn batched_decode_with_sequence_ids_matches_isolated_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = test_config();
     let batch = build_wrapper(&config);
     let single_a = build_wrapper(&config);
@@ -160,6 +176,7 @@ fn batched_decode_with_sequence_ids_matches_isolated_rows() {
 
 #[test]
 fn embedding_prefill_populates_the_same_sequence_cache() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = test_config();
     let with_ids = build_wrapper(&config);
     let with_embeds = build_wrapper(&config);
@@ -216,6 +233,7 @@ fn concurrent_sequences_do_not_share_or_overwrite_state() {
 
 #[test]
 fn release_reset_and_snapshot_restore_make_reuse_equivalent() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = test_config();
     let wrapper = build_wrapper(&config);
     let seq_a = SequenceId::from_raw(50);

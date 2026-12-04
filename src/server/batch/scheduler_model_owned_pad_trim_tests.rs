@@ -152,7 +152,10 @@ pub(super) fn tiny_gemma3() -> Gemma3Wrapper {
         mlxcel_core::from_slice_f32(&[0.0; HIDDEN as usize], &[HIDDEN]),
     );
     put(&mut w, "lm_head.weight".into(), &[VOCAB, HIDDEN]);
+    // Ring storage: these tests pin the snapshot path, which paged sliding
+    // storage (issue #3256) replaces for FP16 sequences.
     Gemma3Wrapper::new(Gemma3Model::from_weights(&w, &args).expect("tiny gemma3 loads"))
+        .without_paged_sliding()
 }
 
 fn scheduler(chunk: usize, backend: DecodeStorageBackend) -> BatchScheduler {
@@ -178,6 +181,7 @@ fn scheduler(chunk: usize, backend: DecodeStorageBackend) -> BatchScheduler {
 
 fn options(max_tokens: usize) -> ServerGenerateOptions {
     ServerGenerateOptions {
+        diffusion: Default::default(),
         n_indent: 0,
         t_max_predict_ms: None,
         reasoning_budget_message: None,
@@ -359,11 +363,13 @@ fn assert_padded_matches_unpadded(prompt_len: usize, chunk: usize, backend: Deco
 
 #[test]
 fn full_padded_prefill_within_the_window_matches_unpadded() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_padded_matches_unpadded(5, 0, DecodeStorageBackend::Dense);
 }
 
 #[test]
 fn full_padded_prefill_past_the_window_matches_unpadded() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 13 real tokens padded to 32, both past the 8-token window.
     assert_padded_matches_unpadded(13, 0, DecodeStorageBackend::Dense);
     // The default server shape: shadow paged accounting over model-owned K/V.
@@ -372,6 +378,7 @@ fn full_padded_prefill_past_the_window_matches_unpadded() {
 
 #[test]
 fn chunked_padded_prefill_matches_unpadded() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 37 tokens in 16-token chunks, each padded to 32: the first chunk and two
     // continuation chunks are rewound, the continuations onto a rolled window.
     assert_padded_matches_unpadded(37, 16, DecodeStorageBackend::Dense);

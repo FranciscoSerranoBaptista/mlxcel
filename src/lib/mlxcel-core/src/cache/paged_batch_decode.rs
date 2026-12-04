@@ -381,6 +381,37 @@ pub fn paged_batch_decode_attention(
     scale: f32,
     softcap: f32,
 ) -> Option<UniquePtr<MlxArray>> {
+    paged_decode_rows(
+        q_batched, k_batched, v_batched, caches, scale, softcap, None,
+    )
+}
+
+/// One scheduler-owned row's decode step through the fused paged read.
+///
+/// A pool-backed layer of a scheduler-owned sequence has no dense copy of its
+/// keys, so below the batch floor the alternative is a gather of the whole
+/// visible range every step. This entry takes the fused kernel at any length;
+/// the kill switch and the kernel's structural declines still apply, and a
+/// decline falls back to the gather as in the batched entry (issue #3256).
+pub fn paged_single_decode_attention(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    cache: &mut KVCache,
+    scale: f32,
+) -> Option<UniquePtr<MlxArray>> {
+    paged_decode_rows(q, k, v, &mut [cache], scale, 0.0, Some(0))
+}
+
+fn paged_decode_rows(
+    q_batched: &MlxArray,
+    k_batched: &MlxArray,
+    v_batched: &MlxArray,
+    caches: &mut [&mut KVCache],
+    scale: f32,
+    softcap: f32,
+    floor: Option<usize>,
+) -> Option<UniquePtr<MlxArray>> {
     let batch = caches.len();
     let servable = batch_is_servable(caches, softcap).and_then(|()| {
         if !is_single_token_batch(&ffi::array_shape(q_batched), batch)
@@ -406,10 +437,19 @@ pub fn paged_batch_decode_attention(
     let layer_idx = backing.layer_idx;
 
     // Past this point the pool is mutated, so every exit must return `Some`.
-    for (b, cache) in caches.iter_mut().enumerate() {
-        let k_i = slice_row(k_batched, b);
-        let v_i = slice_row(v_batched, b);
-        cache.write_paged(&k_i, &v_i);
+    // A decode-graph step (issue #3668) writes a single row through the
+    // batched write too: its slot is then a staged array, where the per-row
+    // write takes the slot as a host value a captured graph would freeze.
+    let structure = crate::step_graph::structure_active();
+    if !((batch > 1 || structure)
+        && crate::memory::batched_decode_launches()
+        && write_rows_batched(&backing, caches, k_batched, v_batched))
+    {
+        for (b, cache) in caches.iter_mut().enumerate() {
+            let k_i = slice_row(k_batched, b);
+            let v_i = slice_row(v_batched, b);
+            cache.write_paged(&k_i, &v_i);
+        }
     }
 
     let states: Vec<Ref<'_, PagedSequenceState>> = caches
@@ -426,7 +466,14 @@ pub fn paged_batch_decode_attention(
     let state_refs: Vec<&PagedSequenceState> = states.iter().map(|state| &**state).collect();
 
     let mut pool = backing.pool.borrow_mut();
-    match pool.paged_decode_batched(q_batched, &state_refs, layer_idx, scale) {
+    // The same step always takes the fused launch: the gather path's shapes
+    // grow with the context.
+    let floor = if structure {
+        0
+    } else {
+        floor.unwrap_or_else(|| batch_floor(&state_refs, layer_idx))
+    };
+    match pool.paged_decode_batched_with_floor(q_batched, &state_refs, layer_idx, scale, floor) {
         Ok((launched, outcome)) => {
             // Which kernel a server actually ran has to be visible without a
             // profiler and without an operator opting into debug logging; a
@@ -460,6 +507,72 @@ pub fn paged_batch_decode_attention(
             // pre-#899 path panicked on exactly these conditions too.
             panic!("PagedBlockPool::paged_decode_batched failed on layer {layer_idx}: {reason}");
         }
+    }
+}
+
+/// The step's K/V append for every row through
+/// [`super::PagedBlockPool::write_decode_rows`] (issue #3665): host
+/// bookkeeping per row, the tensor writes as one indexed in-place write per
+/// side. Returns `false`, with nothing written, when two rows share one
+/// sequence state, so the caller's per-row loop runs instead.
+fn write_rows_batched(
+    backing: &super::PagedBacking,
+    caches: &mut [&mut KVCache],
+    k_batched: &MlxArray,
+    v_batched: &MlxArray,
+) -> bool {
+    let layer_idx = backing.layer_idx;
+    {
+        let mut guards = Vec::with_capacity(caches.len());
+        for cache in caches.iter() {
+            let state = &cache
+                .paged_backing
+                .as_ref()
+                .expect("checked by batch_is_servable")
+                .state;
+            match state.try_borrow_mut() {
+                Ok(guard) => guards.push(guard),
+                Err(_) => return false,
+            }
+        }
+        let mut states: Vec<&mut PagedSequenceState> =
+            guards.iter_mut().map(|g| &mut **g).collect();
+        // Bookkeeping that does not add up is a hard error, as in the
+        // per-row `write_paged` this replaces.
+        if let Err(reason) = backing.pool.borrow_mut().write_decode_rows(
+            &mut states,
+            layer_idx,
+            k_batched,
+            v_batched,
+        ) {
+            panic!("PagedBlockPool::write_decode_rows failed on layer {layer_idx}: {reason}");
+        }
+    }
+    // `write_paged` advances the cache offset with the pool length; the RoPE
+    // of the next step reads it.
+    for cache in caches.iter_mut() {
+        cache.offset += 1;
+    }
+    true
+}
+
+/// The visible-token floor of a batched step on `layer_idx`.
+///
+/// A window-bounded sliding layer exists only in the pool, so the alternative
+/// to the fused read is a gather of every row's window every step; on GB10 the
+/// gather is what a 256-token B=4 cell paid on GB10 while every row's window
+/// was below the floor (issue #3256: -14.7% against the dense ring). Other
+/// layers keep the measured batch-size policy.
+fn batch_floor(states: &[&PagedSequenceState], layer_idx: usize) -> usize {
+    let windowed = states.iter().all(|state| {
+        state
+            .layer(layer_idx)
+            .is_some_and(|layer| layer.window.is_some())
+    });
+    if windowed {
+        0
+    } else {
+        crate::paged_v2::active_required_visible_tokens(states.len())
     }
 }
 
@@ -521,3 +634,7 @@ mod paged_batch_decode_tests;
 #[cfg(test)]
 #[path = "paged_pool_offset_tests.rs"]
 mod paged_pool_offset_tests;
+
+#[cfg(test)]
+#[path = "paged_sliding_batch_tests.rs"]
+mod paged_sliding_batch_tests;

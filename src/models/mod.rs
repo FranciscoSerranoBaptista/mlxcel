@@ -159,8 +159,10 @@ pub mod afmoe;
 pub mod apertus;
 pub mod arcee;
 pub mod baichuan;
+pub mod bailing_hybrid;
 pub mod bailing_moe;
 pub mod bailing_moe_linear;
+pub mod bailing_moe_v3;
 pub mod bert;
 // Facade: the two config types are re-exported from `bert`, so callers keep
 // one public path (`models::bert::BertArgs`).
@@ -186,6 +188,9 @@ pub mod deepseek_v2;
 pub mod deepseek_v3;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
+pub mod deepseek_v41;
+/// DeepSeek-V4.1 bundled DSpark drafter (issue #3262).
+pub mod deepseek_v41_dspark;
 /// Dense Qwen3 and Llama as DSpark speculative-decoding targets (issue #3261).
 pub mod dense_speculative;
 pub mod diffusion_gemma;
@@ -208,6 +213,7 @@ pub mod flint;
 mod flint_config;
 mod flint_sanitize;
 pub mod florence2;
+pub mod gear;
 pub mod gemma;
 pub mod gemma2;
 pub mod gemma3;
@@ -232,6 +238,7 @@ pub mod gpt_oss;
 pub(crate) mod gpt_oss_common;
 pub mod gptj;
 pub mod granite;
+pub mod granitemoe;
 pub mod granitemoehybrid;
 pub mod helium;
 pub mod hunyuan_moe;
@@ -261,6 +268,8 @@ pub mod laguna_speculative;
 pub mod lfm2;
 pub mod lfm2_embedding;
 pub mod lfm3;
+pub mod lfm3_audio;
+pub mod lfm3_omni;
 pub mod lille_130m;
 pub mod limite;
 pub(crate) mod limite_layers;
@@ -286,6 +295,7 @@ pub mod minimax_m3;
 pub mod ministral3;
 pub mod ministral3_embedding;
 pub mod mistral4;
+pub mod mistral_contrastive;
 pub mod mixtral;
 pub mod mllama;
 pub mod modernbert;
@@ -310,7 +320,9 @@ pub mod nemotron_voicechat;
 pub mod olmo;
 pub mod olmo2;
 pub mod olmo3;
+pub mod olmo_hybrid;
 pub mod olmoe;
+pub mod omoikane;
 pub mod openai_privacy_filter;
 pub(crate) mod openai_privacy_filter_layers;
 pub mod openelm;
@@ -331,7 +343,6 @@ pub mod qwen2_moe;
 pub mod qwen2_vl;
 pub mod qwen3;
 pub mod qwen3_5;
-pub(crate) mod qwen3_5_layer_state;
 pub mod qwen3_5_mtp_target;
 pub mod qwen3_embedding;
 pub mod qwen3_moe;
@@ -354,6 +365,7 @@ pub(crate) mod raon_mhc;
 pub(crate) mod raon_rda;
 pub mod reasoning_effort_steering;
 pub mod recurrent_gemma;
+pub mod ricursive;
 pub mod rwkv7;
 pub mod seed_oss;
 pub mod siglip_text;
@@ -370,6 +382,9 @@ pub mod speculative_exactness_diag;
 pub mod speculative_exactness_draws;
 #[cfg(test)]
 mod speculative_exactness_survey_tests;
+pub(crate) mod ssm_layer_state;
+#[cfg(test)]
+mod ssm_layer_state_tests;
 pub mod stablelm;
 pub mod starcoder2;
 pub mod step3p5;
@@ -391,8 +406,10 @@ pub use afmoe::AfmoeModel;
 pub use apertus::ApertusModel;
 pub use arcee::ArceeModel;
 pub use baichuan::BaichuanModel;
+pub use bailing_hybrid::BailingHybridModel;
 pub use bailing_moe::BailingMoeModel;
 pub use bailing_moe_linear::BailingMoeLinearModel;
+pub use bailing_moe_v3::BailingMoeV3Model;
 pub use bitnet::BitNetModel;
 pub use cohere::CohereModel;
 pub use cohere_compass::CohereCompassTextModel;
@@ -407,6 +424,7 @@ pub use deepseek_v4::DeepSeekV4Model;
 pub use deepseek_v32::DeepSeekV32Model;
 pub use deepseek_v32::hy_v4;
 pub use deepseek_v32::hy_v4::HyV4Model;
+pub use deepseek_v41::DeepSeekV41Model;
 pub(crate) use detection::is_longcat_sparse_architecture;
 pub(crate) use detection::is_sequence_classification_architecture;
 pub(crate) use detection::vlm_has_vision;
@@ -434,6 +452,7 @@ pub use florence2::{
     Florence2RunOutput, Florence2SeqCache, Florence2Task, Florence2TaskResult, Florence2TextConfig,
     Florence2TextModel, Florence2VisionConfig, Florence2VlmModel, florence2_loc_token_id,
 };
+pub use gear::GearModel;
 pub use gemma::GemmaModel;
 pub use gemma2::Gemma2Model;
 pub use gemma3::{Gemma3Model, Gemma3Wrapper};
@@ -451,6 +470,7 @@ pub use gpt_oss::{GptOssModel, GptOssWrapper};
 pub use gpt2::Gpt2Model;
 pub use gptj::GptJModel;
 pub use granite::GraniteModel;
+pub use granitemoe::GraniteMoeModel;
 pub use granitemoehybrid::GraniteMoeHybridModel;
 pub use helium::HeliumModel;
 pub use hunyuan_moe::HunyuanMoeModel;
@@ -469,6 +489,8 @@ pub use kolibri1::Kolibri1Model;
 pub use laguna::{LagunaModel, LagunaWrapper};
 pub use lfm2::Lfm2Model;
 pub use lfm3::Lfm3Model;
+pub use lfm3_audio::{Lfm3AudioConfig, Lfm3AudioModel};
+pub use lfm3_omni::{Lfm3OmniConfig, Lfm3OmniModel};
 pub use lille_130m::Lille130mModel;
 pub use limite::{LimiteModel, LimiteWrapper};
 pub use llada2_moe::Llada2MoeModel;
@@ -507,9 +529,11 @@ pub use nemotron_parse::{
     NemotronParseConfig, NemotronParseModel, NemotronParseRunOutput, NemotronParseVlmModel,
 };
 pub use olmo::OlmoModel;
+pub use olmo_hybrid::OlmoHybridModel;
 pub use olmo2::OLMo2Model;
 pub use olmo3::OLMo3Model;
 pub use olmoe::OlmoeModel;
+pub use omoikane::OmoikaneModel;
 pub use openelm::OpenElmModel;
 pub use paddleocr_vl::{PaddleOcrTextConfig, PaddleOcrTextModel};
 pub use phi::PhiModel;
@@ -532,6 +556,7 @@ pub use qwen3_vl_moe::Qwen3VLMoeModel;
 pub use qwen4_exp::Qwen4ExpModel;
 pub use raon1_mini::Raon1MiniModel;
 pub use recurrent_gemma::GriffinModel;
+pub use ricursive::{RicursiveModel, RicursiveWrapper};
 pub use rwkv7::Rwkv7;
 pub(crate) use sanitize::{
     Gemma4WeightBacking, config_has_quantization_metadata, is_modelopt_nvfp4_text_checkpoint,
@@ -611,6 +636,7 @@ pub enum ModelType {
     Gemma4VLM,         // Gemma 4 VLM (vision-language)
     Gemma4Unified,     // Gemma 4 Unified (encoder-free text + vision + audio)
     LlavaVLM,          // LLaVA (CLIP/SigLIP + Llama/Qwen2)
+    LlavaOnevisionVLM, // LLaVA-OneVision (SigLIP + Qwen2, AnyRes and video)
     GraniteVisionVLM,  // Granite Vision (SigLIP multi-tap + Granite text, AnyRes)
     GraniteDoclingVLM, // Page-to-DocLang (tiled vision + DeepStack + Granite)
     Granite4VisionVLM, // Granite 4 Vision (SigLIP + window-QFormer + Granite-4 hybrid)
@@ -643,6 +669,7 @@ pub enum ModelType {
     YoutuLLM,          // Youtu-LLM (text-only Youtu MLA decoder, no vision tower)
     YoutuVLM,          // Youtu-VL (SigLIP2 windowed-attn + DeepSeek-V3-style MLA)
     InternVLChatVLM,   // InternVL (internvl_chat): InternViT + pixel-shuffle mlp1 + Qwen2 text
+    InternVLHfVLM,     // InternVL (internvl): InternViT + pixel-shuffle mlp1 + Qwen3 text
     /// LLM-jp-VL (`llmjpvl`): SigLIP2 tower + pixel-shuffle `mlp1` + a
     /// Llama (llm-jp-4-vl-9B) or Qwen3 (Jagle-VL-2.2B) decoder.
     LlmJpVLM,
@@ -656,6 +683,7 @@ pub enum ModelType {
     SmolVLM,  // SmolVLM/SmolVLM2 (smolvlm): SigLIP + pixel-shuffle connector + SmolLM2 text
     Idefics2, // Idefics2 (idefics2): SigLIP + perceiver-resampler connector + Mistral text
     MiniCPMOVLM, // MiniCPM-o (dynamic SigLIP + resampler + Qwen3-VL text)
+    MiniCPMV47VLM, // MiniCPM-V 4.7 (canvas M-RoPE)
     MiniCPMV46VLM, // MiniCPM-V 4.6 (SigLIP + VitMerger + Merger + Qwen3.5 text)
     MiniCPMOcrVLM, // MiniCPM-OCR 1.0 (sliced pages + Qwen3.5 text)
     Moondream3VLM, // Moondream3 (custom ViT + custom text decoder, query/caption image path)
@@ -711,6 +739,10 @@ pub enum ModelType {
     HyV4,
     /// DeepSeek-V4 (HyperConnections, pooled-KV compression, HiSA, hash-routed MoE).
     DeepSeekV4,
+    /// DeepSeek-V4.1 (non-overlapping compressor, decoupled indexer, engram).
+    DeepSeekV41,
+    /// DeepSeek-V4.1 with the vision tower (ViT + space-to-depth Aligner).
+    DeepSeekV41VLM,
     /// Xing4.0 (DeepSeek-V3 MLA + MoE inside a manifold hyper-connection stream).
     Xing40,
     /// rednote dots.llm1 (DeepSeek-V3-style MoE without MLA).
@@ -750,6 +782,19 @@ pub enum ModelType {
     /// same MoE block interleaved with gated-linear-attention layers whose decay
     /// is a fixed ALiBi schedule.
     BailingMoeLinear,
+    /// Ant Group Ling-2.6-flash (`bailing_hybrid`): GLA linear attention
+    /// interleaved with absorbed MLA every `layer_group_size`-th layer, a
+    /// float32 GLA state and a `-inf` group-limited router mask. Ling-3.x
+    /// shares the `model_type` but is a different architecture (see
+    /// [`ModelType::BailingMoeV3`]).
+    BailingHybrid,
+    /// Ant Group Ling-3.0 (`bailing_hybrid` + `BailingMoeV3ForCausalLM`): Kimi
+    /// delta attention interleaved with head-gated absorbed MLA every
+    /// `layer_group_size`-th layer, feeding the group-limited sigmoid MoE.
+    BailingMoeV3,
+    /// Omoikane (`omoikane`): Gated DeltaNet layers interleaved with MLA
+    /// layers, dense or group-limited routed FFNs, and a dropped MTP layer.
+    Omoikane,
 
     /// Arcee AFMoE (`afmoe`, the Trinity family): hybrid sliding/full
     /// attention with NoPE global layers, a sigmoid attention gate,
@@ -779,6 +824,8 @@ pub enum ModelType {
 
     // IBM Granite
     Granite,
+    // IBM GraniteMoE (Granite 3.x sparse MoE)
+    GraniteMoe,
 
     // BitNet (1.58-bit ternary)
     BitNet,
@@ -793,6 +840,9 @@ pub enum ModelType {
     Olmo,
     Olmo2,
     Olmo3,
+    /// OLMo Hybrid (`olmo_hybrid`): three GatedDeltaNet linear-attention
+    /// layers per full-attention layer.
+    OlmoHybrid,
     OpenElm, // Apple OpenELM (layer-wise scaling: per-layer head counts and FFN widths)
 
     // GPT-2 lineage
@@ -810,6 +860,7 @@ pub enum ModelType {
     Laguna, // Poolside Laguna XS / S (hybrid sliding/full MoE with NVFP4 experts)
 
     Limite, // Paradigma Limite (MUDD dense connections, sliding/NoPE-global, sigmoid-softcapped head)
+    Ricursive, // Ricursive Ripple (sandwich norms, sliding RoPE / NoPE-global, value residuals)
 
     // Other Transformer models
     Lille130m, // Lille 130M (fused-QKV GQA, in-sublayer RMSNorm, traditional RoPE)
@@ -841,8 +892,17 @@ pub enum ModelType {
     // Liquid Foundation Models (short-conv + attention hybrid)
     Lfm2,
     Lfm3,
+    Lfm3VL, // LFM3-VL (lfm3_vl): LFM3 text backbone + conv/attention vision tower
+    /// LFM3-Audio: LFM3 backbone + log-mel encoder + MaskGIT depth decoder.
+    Lfm3Audio,
+    /// LFM3-Omni: LFM3-Audio plus the LFM3-VL vision tower and projector.
+    Lfm3Omni,
     Lfm2Moe,
     Lfm2VL, // LFM2-VL (lfm2_vl): packed-patch SigLIP2 ViT + LFM2 hybrid text
+
+    /// Gear (`gear`): Gemma-style decoder mixing full attention, sliding
+    /// attention and a gated short-convolution mixer.
+    Gear,
 
     // Thinking Machines Inkling text and HMLP vision-language model
     Inkling,
@@ -911,6 +971,7 @@ pub enum ModelType {
     Gemma3Embedding,          // EmbeddingGemma (gemma3_text, bidirectional)
     EmbeddingGemma2,          // EmbeddingGemma 2 (embedding_gemma2 / embedding_gemma2_text)
     Qwen3Embedding,           // Qwen3-Embedding (qwen3 + 1_Pooling lasttoken)
+    MistralContrastive,       // Mistral Multimodal Embed (mistral_contrastive)
     Qwen3VLEmbedding,         // Qwen3-VL-Embedding (qwen3_vl)
     Lfm2Embedding,            // LFM2 bidirectional embedder (lfm2)
     Ministral3Embedding,      // Ministral3 bidirectional embedder (ministral3)
@@ -960,6 +1021,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Gemma4VLM,
     ModelType::Gemma4Unified,
     ModelType::LlavaVLM,
+    ModelType::LlavaOnevisionVLM,
     ModelType::GraniteVisionVLM,
     ModelType::GraniteDoclingVLM,
     ModelType::Granite4VisionVLM,
@@ -967,6 +1029,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::DeepSeekOcr2VLM,
     ModelType::UnlimitedOcrVLM,
     ModelType::DeepSeekVL2,
+    ModelType::DeepSeekV41VLM,
     ModelType::LlavaBunnyVLM,
     ModelType::FastVLM,
     ModelType::Ernie45MoeVLM,
@@ -992,6 +1055,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::YoutuLLM,
     ModelType::YoutuVLM,
     ModelType::InternVLChatVLM,
+    ModelType::InternVLHfVLM,
     ModelType::LlmJpVLM,
     ModelType::MageVLM,
     ModelType::GotOcrVLM,
@@ -1000,6 +1064,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Idefics2,
     ModelType::MiniCPMOVLM,
     ModelType::MiniCPMV46VLM,
+    ModelType::MiniCPMV47VLM,
     ModelType::MiniCPMOcrVLM,
     ModelType::Moondream3VLM,
     ModelType::Moondream2VLM,
@@ -1038,6 +1103,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::DeepSeekV32,
     ModelType::HyV4,
     ModelType::DeepSeekV4,
+    ModelType::DeepSeekV41,
     ModelType::Xing40,
     ModelType::Dots1,
     // Cohere family
@@ -1061,6 +1127,9 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::MiMoV2VLM,
     ModelType::BailingMoe,
     ModelType::BailingMoeLinear,
+    ModelType::BailingHybrid,
+    ModelType::BailingMoeV3,
+    ModelType::Omoikane,
     ModelType::Afmoe,
     ModelType::Arcee,
     ModelType::Klear,
@@ -1072,6 +1141,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::SeedOss,
     // IBM Granite
     ModelType::Granite,
+    ModelType::GraniteMoe,
     // BitNet (1.58-bit ternary)
     ModelType::BitNet,
     // Korean models
@@ -1083,6 +1153,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Olmo,
     ModelType::Olmo2,
     ModelType::Olmo3,
+    ModelType::OlmoHybrid,
     ModelType::OpenElm,
     // GPT-2 lineage
     ModelType::Gpt2,
@@ -1097,6 +1168,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Mellum,
     ModelType::Laguna,
     ModelType::Limite,
+    ModelType::Ricursive,
     // Other Transformer models
     ModelType::Helium,
     ModelType::Lille130m,
@@ -1122,8 +1194,13 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     // Liquid Foundation Models
     ModelType::Lfm2,
     ModelType::Lfm3,
+    ModelType::Lfm3VL,
+    ModelType::Lfm3Audio,
+    ModelType::Lfm3Omni,
     ModelType::Lfm2Moe,
     ModelType::Lfm2VL,
+    // Gear (conv mixer + sliding/full attention hybrid)
+    ModelType::Gear,
     ModelType::Inkling,
     ModelType::InklingVLM,
     ModelType::Inkling2VLM,
@@ -1166,6 +1243,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Gemma3Embedding,
     ModelType::EmbeddingGemma2,
     ModelType::Qwen3Embedding,
+    ModelType::MistralContrastive,
     ModelType::Qwen3VLEmbedding,
     ModelType::Lfm2Embedding,
     ModelType::Ministral3Embedding,
@@ -1299,6 +1377,8 @@ impl ModelType {
             ModelType::DeepSeekV32 => ("DeepSeek v3.2", "DeepSeek"),
             ModelType::HyV4 => ("Hy4", "Tencent"),
             ModelType::DeepSeekV4 => ("DeepSeek v4", "DeepSeek"),
+            ModelType::DeepSeekV41 => ("DeepSeek v4.1", "DeepSeek"),
+            ModelType::DeepSeekV41VLM => ("DeepSeek-V4.1 VLM", "DeepSeek VLM"),
             ModelType::Xing40 => (
                 "Xing4.0 (DeepSeek-V3 MoE, hyper-connection stream)",
                 "DeepSeek",
@@ -1340,9 +1420,18 @@ impl ModelType {
                 "Ling / Ring linear-attention MoE (GLA + full attention hybrid)",
                 "Bailing",
             ),
+            ModelType::BailingHybrid => (
+                "Ling-2.6-flash hybrid (GLA + MLA interleave, group-limited MoE)",
+                "Bailing",
+            ),
+            ModelType::BailingMoeV3 => (
+                "Ling-3.0 hybrid (KDA + head-gated MLA interleave, group-limited MoE)",
+                "Bailing",
+            ),
 
             // ----- IBM Granite -----
             ModelType::Granite => ("Granite (dense)", "Granite"),
+            ModelType::GraniteMoe => ("GraniteMoE (Granite 3.x sparse MoE)", "Granite"),
             ModelType::BitNet => ("BitNet b1.58 (ternary)", "BitNet"),
             ModelType::GraniteMoeHybrid => ("Granite 4 (Mamba2 + attention hybrid)", "Granite"),
 
@@ -1358,6 +1447,7 @@ impl ModelType {
             ModelType::Olmo => ("OLMo 1", "OLMo"),
             ModelType::Olmo2 => ("OLMo 2", "OLMo"),
             ModelType::Olmo3 => ("OLMo 3", "OLMo"),
+            ModelType::OlmoHybrid => ("OLMo Hybrid (Attention + GatedDeltaNet hybrid)", "OLMo"),
             ModelType::OpenElm => ("Apple OpenELM (layer-wise scaling)", "Specialized"),
             ModelType::OLMoE => ("OLMoE (MoE)", "OLMo"),
 
@@ -1417,6 +1507,10 @@ impl ModelType {
 
             // ----- Hybrid (Attention + SSM) -----
             ModelType::Jamba => ("Jamba (Mamba + Transformer + MoE)", "Hybrid"),
+            ModelType::Omoikane => (
+                "Omoikane (Gated DeltaNet + MLA hybrid, dense and routed FFNs)",
+                "Hybrid",
+            ),
 
             // ----- Falcon -----
             ModelType::FalconH1 => ("Falcon-H1 (Mamba2 + Attention parallel hybrid)", "Falcon"),
@@ -1427,7 +1521,20 @@ impl ModelType {
                 "LFM3 (gated full/sliding attention and short conv)",
                 "Liquid",
             ),
+            ModelType::Lfm3VL => (
+                "LFM3-VL (linear patchifier + conv/attention vision tower, LFM3 text)",
+                "Liquid",
+            ),
+            ModelType::Lfm3Audio => (
+                "LFM3-Audio (log-mel encoder + MaskGIT depth decoder + Liquid codec)",
+                "Liquid",
+            ),
+            ModelType::Lfm3Omni => (
+                "LFM3-Omni (LFM3-VL vision tower + LFM3-Audio speech in, text or speech out)",
+                "Liquid",
+            ),
             ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "Liquid"),
+            ModelType::Gear => ("Gear (conv mixer + sliding/full attention hybrid)", "Gear"),
             ModelType::Lfm2VL => ("LFM2-VL (packed-patch ViT + LFM2 hybrid text)", "Liquid"),
             ModelType::Inkling => (
                 "Inkling (relative-bias attention + shared-expert MoE)",
@@ -1482,6 +1589,7 @@ impl ModelType {
                 "Embedding",
             ),
             ModelType::Qwen3Embedding => ("Qwen3-Embedding (last-token)", "Embedding"),
+            ModelType::MistralContrastive => ("Mistral Multimodal Embed (multimodal)", "Embedding"),
             ModelType::Qwen3VLEmbedding => ("Qwen3-VL-Embedding (multimodal)", "Embedding"),
             ModelType::Lfm2Embedding => ("LFM2.5-Embedding (bidirectional LFM2)", "Embedding"),
             ModelType::Ministral3Embedding => {
@@ -1544,6 +1652,10 @@ impl ModelType {
             ModelType::Flint => ("Flint (RecursiveSI hybrid MoE)", "MoE (other)"),
             ModelType::Laguna => ("Laguna XS / S (Poolside code, hybrid MoE)", "Specialized"),
             ModelType::Limite => ("Paradigma Limite (MUDD, sliding/global)", "Specialized"),
+            ModelType::Ricursive => (
+                "Ricursive Ripple (sliding/NoPE-global, value residuals)",
+                "Specialized",
+            ),
             ModelType::StableLM => ("StableLM", "Specialized"),
             ModelType::Baichuan => ("Baichuan", "Specialized"),
             ModelType::MiniCPM => ("MiniCPM 1", "Specialized"),
@@ -1563,6 +1675,7 @@ impl ModelType {
 
             // ----- Other VLM (cross-family vision-language stacks) -----
             ModelType::LlavaVLM => ("LLaVA (CLIP/SigLIP + Llama/Qwen2)", "Other VLM"),
+            ModelType::LlavaOnevisionVLM => ("LLaVA-OneVision (SigLIP + Qwen2)", "LLaVA-OneVision"),
             ModelType::GraniteVisionVLM => ("Granite Vision (SigLIP + Granite)", "Granite VLM"),
             ModelType::GraniteDoclingVLM => {
                 ("Granite for Docling (SigLIP + Granite)", "Granite VLM")
@@ -1577,7 +1690,7 @@ impl ModelType {
                 "Other VLM",
             ),
             ModelType::UnlimitedOcrVLM => (
-                "Unlimited-OCR (SAM + CLIP + DeepSeek MoE, ring sliding decode)",
+                "Unlimited-OCR (SAM + CLIP + DeepSeek MoE; v1 ring sliding decode, v2 DASH page attention)",
                 "Other VLM",
             ),
             ModelType::DeepSeekVL2 => (
@@ -1588,6 +1701,7 @@ impl ModelType {
             ModelType::FastVLM => ("FastVLM (FastViTHD + Qwen2)", "Other VLM"),
             ModelType::Ernie45MoeVLM => ("ERNIE 4.5 MoE VL (DFNRope + MoE)", "ERNIE"),
             ModelType::HunyuanVLM => ("Hunyuan-VL (ViT + XD-RoPE)", "Other VLM"),
+            ModelType::InternVLHfVLM => ("InternVL 3.5 HF (InternViT + Qwen3)", "Other VLM"),
             ModelType::InternVLChatVLM => {
                 ("InternVL (InternViT + pixel-shuffle + Qwen2)", "Other VLM")
             }
@@ -1637,6 +1751,10 @@ impl ModelType {
             ),
             ModelType::MiniCPMOcrVLM => (
                 "MiniCPM-OCR 1.0 (minicpm_ocr; sliced SigLIP + Qwen3.5 text)",
+                "Other VLM",
+            ),
+            ModelType::MiniCPMV47VLM => (
+                "MiniCPM-V 4.7 (minicpmv4_7; SigLIP + canvas M-RoPE + Qwen3.5 dense or MoE text)",
                 "Other VLM",
             ),
             ModelType::MiniCPMV46VLM => (
@@ -1723,6 +1841,7 @@ mod metadata_tests {
             Gemma4VLM,
             Gemma4Unified,
             LlavaVLM,
+            LlavaOnevisionVLM,
             GraniteVisionVLM,
             GraniteDoclingVLM,
             Granite4VisionVLM,
@@ -1755,6 +1874,7 @@ mod metadata_tests {
             YoutuLLM,
             YoutuVLM,
             InternVLChatVLM,
+            InternVLHfVLM,
             LlmJpVLM,
             MageVLM,
             GotOcrVLM,
@@ -1763,6 +1883,7 @@ mod metadata_tests {
             Idefics2,
             MiniCPMOVLM,
             MiniCPMV46VLM,
+            MiniCPMV47VLM,
             MiniCPMOcrVLM,
             Moondream3VLM,
             Moondream2VLM,
@@ -1798,6 +1919,8 @@ mod metadata_tests {
             DeepSeekV32,
             HyV4,
             DeepSeekV4,
+            DeepSeekV41,
+            DeepSeekV41VLM,
             Xing40,
             Dots1,
             Cohere,
@@ -1819,6 +1942,9 @@ mod metadata_tests {
             MiMoV2VLM,
             BailingMoe,
             BailingMoeLinear,
+            BailingHybrid,
+            BailingMoeV3,
+            Omoikane,
             Afmoe,
             Arcee,
             Klear,
@@ -1827,6 +1953,7 @@ mod metadata_tests {
             Apertus,
             SeedOss,
             Granite,
+            GraniteMoe,
             BitNet,
             ExaOne,
             ExaOne4,
@@ -1835,6 +1962,7 @@ mod metadata_tests {
             Olmo,
             Olmo2,
             Olmo3,
+            OlmoHybrid,
             OpenElm,
             Gpt2,
             GptBigCode,
@@ -1848,6 +1976,7 @@ mod metadata_tests {
             Flint,
             Laguna,
             Limite,
+            Ricursive,
             Helium,
             Lille130m,
             K2Horizon,
@@ -1869,8 +1998,12 @@ mod metadata_tests {
             FalconH1,
             Lfm2,
             Lfm3,
+            Lfm3VL,
+            Lfm3Audio,
+            Lfm3Omni,
             Lfm2Moe,
             Lfm2VL,
+            Gear,
             Inkling,
             InklingVLM,
             Inkling2VLM,
@@ -1903,6 +2036,7 @@ mod metadata_tests {
             Gemma3Embedding,
             EmbeddingGemma2,
             Qwen3Embedding,
+            MistralContrastive,
             Qwen3VLEmbedding,
             Lfm2Embedding,
             Ministral3Embedding,
@@ -1994,11 +2128,14 @@ mod metadata_tests {
 #[path = "detection_tests.rs"]
 mod detection_tests;
 #[cfg(test)]
+#[path = "gear_tests.rs"]
+mod gear_tests;
+#[cfg(test)]
 #[path = "inkling_detection_tests.rs"]
 mod inkling_detection_tests;
 #[cfg(test)]
 #[path = "iquestloopcoder_tests.rs"]
-mod iquestloopcoder_tests;
+pub(crate) mod iquestloopcoder_tests;
 #[cfg(test)]
 #[path = "single_row_batch_parity_tests.rs"]
 mod single_row_batch_parity_tests;
@@ -2039,6 +2176,10 @@ mod qwen_vl_position_tests;
 pub(crate) mod qwen3_5_tests;
 
 #[cfg(test)]
+#[path = "prism_hadamard_tests.rs"]
+mod prism_hadamard_tests;
+
+#[cfg(test)]
 #[path = "qwen3_5_mtp_yarn_tests.rs"]
 mod qwen3_5_mtp_yarn_tests;
 
@@ -2068,7 +2209,7 @@ mod conv_decode_tests;
 
 #[cfg(test)]
 #[path = "lfm2_tests.rs"]
-mod lfm2_tests;
+pub(crate) mod lfm2_tests;
 
 #[cfg(test)]
 #[path = "phimoe_tests.rs"]
@@ -2076,7 +2217,7 @@ mod phimoe_tests;
 
 #[cfg(test)]
 #[path = "falcon_h1_tests.rs"]
-mod falcon_h1_tests;
+pub(crate) mod falcon_h1_tests;
 
 #[cfg(test)]
 #[path = "plamo2_tests.rs"]
@@ -2122,3 +2263,7 @@ mod model_owned_kv_mode_tests;
 
 #[cfg(test)]
 mod flint_tests;
+
+#[cfg(test)]
+#[path = "sliding_window_layer_state_tests.rs"]
+pub(crate) mod sliding_window_layer_state_tests;

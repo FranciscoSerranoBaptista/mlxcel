@@ -64,6 +64,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "GptOssWrapper@src/models/gpt_oss.rs",
     "GraniteModel@src/models/granite.rs",
     "GraniteMoeHybridModel@src/models/granitemoehybrid.rs",
+    "GraniteMoeModel@src/models/granitemoe.rs",
     "GriffinModel@src/models/recurrent_gemma.rs",
     "HeliumModel@src/models/helium.rs",
     "HunyuanMoeModel@src/models/hunyuan_moe.rs",
@@ -136,6 +137,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "Qwen3VLMoeModel@src/models/qwen3_vl_moe.rs",
     "Qwen3VLMoeModel@src/vision/qwen3_vl_moe.rs",
     "Raon1MiniModel@src/models/raon1_mini_lm.rs",
+    "RicursiveWrapper@src/models/ricursive.rs",
     "Rwkv7@src/models/rwkv7.rs",
     "SeedOssModel@src/models/seed_oss.rs",
     "SmolLM3Model@src/models/smollm3.rs",
@@ -152,6 +154,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "TensorParallelLlamaModel@src/distributed/tensor_parallel/llama_runtime.rs",
     "TensorParallelQwen35Model@src/distributed/tensor_parallel/llama_runtime.rs",
     "TensorParallelQwen3Model@src/distributed/tensor_parallel/llama_runtime.rs",
+    "TensorParallelQwen3MoeModel@src/distributed/tensor_parallel/llama_runtime.rs",
     "Xing40Model@src/models/xing4_0.rs",
     "YoutuLanguageModel@src/models/youtu_vl_lm.rs",
     "Z1t@src/models/z1t.rs",
@@ -160,6 +163,7 @@ const EXPECTED_NATIVE: &[&str] = &[
 const EXPECTED_DELEGATING: &[&str] = &[
     "DeepSeekOcr2VlModel@src/vision/deepseekocr_2.rs",
     "DeepSeekOcrVlModel@src/vision/deepseekocr.rs",
+    "DeepSeekV41VlModel@src/vision/deepseek_v41_vl.rs",
     "DeepSeekVl2VlModel@src/vision/deepseek_vl2.rs",
     "DotsOcrVlModel@src/vision/dots_ocr.rs",
     "Gemma3nVLModel@src/vision/gemma3n_vl.rs",
@@ -175,6 +179,9 @@ const EXPECTED_DELEGATING: &[&str] = &[
     "KimiK3VLModel@src/vision/kimi_k3_vl.rs",
     "KimiVLModel@src/vision/kimi_vl.rs",
     "Lfm2VlModel@src/vision/lfm2_vl.rs",
+    "Lfm3OmniModel@src/models/lfm3_omni_language.rs",
+    "Lfm3VlModel@src/vision/lfm3_vl.rs",
+    "LlavaOnevisionVLModel@src/vision/llava_onevision.rs",
     "LlmJpTextModel@src/vision/llmjp_vl_text.rs",
     "LlmJpVlModel@src/vision/llmjp_vl.rs",
     "LocateAnythingVLM@src/vision/locateanything.rs",
@@ -203,12 +210,17 @@ const EXPECTED_DELEGATING: &[&str] = &[
 
 const EXPECTED_PER_ROW_FALLBACK: &[&str] = &[
     "BaichuanModel@src/models/baichuan.rs",
+    "BailingHybridModel@src/models/bailing_hybrid.rs",
+    "BailingMoeV3Model@src/models/bailing_moe_v3.rs",
+    "DeepSeekV41Model@src/models/deepseek_v41.rs",
     "Granite4VisionVLModel@src/vision/granite4_vision.rs",
     "HyV4Model@src/models/hy_v4.rs",
     "Lfm3Model@src/models/lfm3.rs",
     "Llama4CxxModel@src/models/llama4.rs",
     "MuseGlimmerTextWrapper@src/models/muse_glimmer.rs",
     "NemotronParseV35VlModel@src/vision/nemotron_parse_v35.rs",
+    "OlmoHybridModel@src/models/olmo_hybrid.rs",
+    "OmoikaneModel@src/models/omoikane.rs",
     "PipelineServerModel@src/distributed/pipeline/server_runtime.rs",
     "Qwen4ExpModel@src/models/qwen4_exp.rs",
     "TensorParallelGemma4Model@src/distributed/tensor_parallel/llama_runtime.rs",
@@ -298,6 +310,7 @@ fn issue_2559_moe_families_use_the_shared_native_route_and_attention() {
         "src/models/solar_open.rs",
         "src/models/exaone_moe.rs",
         "src/models/cohere2_moe.rs",
+        "src/models/granitemoe.rs",
     ] {
         let source = fs::read_to_string(root.join(relative)).expect("model source is readable");
         assert!(

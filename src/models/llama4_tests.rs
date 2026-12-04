@@ -124,6 +124,7 @@ mod snapshot_prompt_cache {
     const SEQ_BASE: u64 = 1_335_000;
 
     use super::super::{Llama4Cache, Llama4CxxModel, Llama4Wrapper, TextArgs};
+    use crate::models::pooled_model::Pooled;
     use mlxcel_core::cache::{KVCacheMode, SequenceId};
     use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
     use mlxcel_core::layers::{ChunkedKVCache, KVCache};
@@ -254,16 +255,24 @@ mod snapshot_prompt_cache {
         w
     }
 
-    pub(super) fn build_wrapper() -> Llama4Wrapper {
+    pub(super) fn build_wrapper() -> Pooled<Llama4Wrapper> {
         build_wrapper_with_layers(LAYERS)
     }
 
-    fn build_wrapper_with_layers(layers: usize) -> Llama4Wrapper {
-        let args = synthetic_args(layers);
-        let weights = synthetic_weights(layers);
+    pub(crate) fn build_raw_wrapper() -> Llama4Wrapper {
+        let args = synthetic_args(LAYERS);
+        let weights = synthetic_weights(LAYERS);
         Llama4Wrapper::new(
             Llama4CxxModel::from_weights(&weights, &args).expect("synthetic Llama 4 must load"),
         )
+    }
+
+    fn build_wrapper_with_layers(layers: usize) -> Pooled<Llama4Wrapper> {
+        let args = synthetic_args(layers);
+        let weights = synthetic_weights(layers);
+        Pooled::new(Llama4Wrapper::new(
+            Llama4CxxModel::from_weights(&weights, &args).expect("synthetic Llama 4 must load"),
+        ))
     }
 
     fn kv(start: i32, n: i32, base: f32) -> UniquePtr<MlxArray> {
@@ -291,13 +300,13 @@ mod snapshot_prompt_cache {
         range.map(|i| i.rem_euclid(VOCAB - 1) + 1).collect()
     }
 
-    pub(super) fn prefill(wrapper: &Llama4Wrapper, seq: SequenceId, tokens: &[i32]) {
+    pub(super) fn prefill(wrapper: &Pooled<Llama4Wrapper>, seq: SequenceId, tokens: &[i32]) {
         wrapper.prepare_sequence_state(seq);
         let prompt = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
         let _ = wrapper.forward_with_sequence_id(&prompt, Some(seq), &mut [], None);
     }
 
-    pub(super) fn decode(wrapper: &Llama4Wrapper, seq: SequenceId, token: i32) -> Vec<f32> {
+    pub(super) fn decode(wrapper: &Pooled<Llama4Wrapper>, seq: SequenceId, token: i32) -> Vec<f32> {
         let input = mlxcel_core::from_slice_i32(&[token], &[1, 1]);
         let logits = wrapper.forward_with_sequence_id(&input, Some(seq), &mut [], None);
         to_vec_f32(logits.as_ref().expect("logits"))
@@ -305,6 +314,7 @@ mod snapshot_prompt_cache {
 
     #[test]
     fn llama4_chunked_cache_round_trips_through_a_snapshot() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut source = Llama4Cache::Chunked(ChunkedKVCache::new(CHUNK));
         if let Llama4Cache::Chunked(cache) = &mut source {
             let _ = cache.update_and_fetch(kv(0, 20, 0.0), kv(0, 20, 10_000.0));
@@ -343,6 +353,7 @@ mod snapshot_prompt_cache {
 
     #[test]
     fn llama4_regular_cache_round_trips_through_a_snapshot() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut source = Llama4Cache::Regular(KVCache::new());
         source.update_and_fetch(kv(0, 12, 0.0), kv(0, 12, 10_000.0));
 
@@ -415,6 +426,7 @@ mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn snapshot_restore_matches_cold_decode() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // 20 prefill tokens past an 8-token chunk means the chunked layers
         // have already trimmed their front when the snapshot is taken, which
         // is the state an exact restore has to reproduce.
@@ -511,6 +523,7 @@ mod snapshot_prompt_cache {
 
     #[test]
     fn a_mid_chunk_split_prefill_matches_the_single_pass() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let whole = build_wrapper();
         let seq_whole = SequenceId::from_raw(SEQ_BASE + 16);
         prefill(&whole, seq_whole, &ids(0..20));
@@ -546,6 +559,7 @@ mod snapshot_prompt_cache {
     /// fix every decode position from 8 on attended over those keys too.
     #[test]
     fn decode_across_chunk_boundaries_matches_the_one_pass_prefill() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let total = 3 * CHUNK;
         let tokens = ids(0..total);
         let vocab = VOCAB as usize;
@@ -726,6 +740,7 @@ mod cache_attend_entry {
     /// prefill in `snapshot_prompt_cache`.
     #[test]
     fn chunked_fp16_layer_takes_the_route_the_block_ran_inside_one_chunk() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let chunk = 16;
         assert_entry_matches_block(
             Llama4Cache::Chunked(ChunkedKVCache::new(chunk)),
@@ -738,6 +753,7 @@ mod cache_attend_entry {
 
     #[test]
     fn dense_fp16_layer_takes_the_route_the_block_ran() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         assert_entry_matches_block(
             Llama4Cache::Regular(KVCache::new()),
             Llama4Cache::Regular(KVCache::new()),
@@ -751,6 +767,7 @@ mod cache_attend_entry {
     /// layer still runs `update_and_fetch` plus SDPA, op for op.
     #[test]
     fn dense_int8_layer_takes_the_route_the_block_ran() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         assert_entry_matches_block(
             Llama4Cache::Regular(KVCache::new_with_mode(KVCacheMode::Int8)),
             Llama4Cache::Regular(KVCache::new_with_mode(KVCacheMode::Int8)),
@@ -783,6 +800,7 @@ mod batched_decode_entry {
     /// `Llama4Cache::attend`.
     #[test]
     fn batched_decode_matches_single_row_decode_past_the_chunk() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let wrapper = build_wrapper();
         let vocab = VOCAB as usize;
         let prompts = [ids(0..20), ids(4..17)];
@@ -833,3 +851,8 @@ mod batched_decode_entry {
         }
     }
 }
+
+pub(crate) use snapshot_prompt_cache::build_raw_wrapper as synthetic_llama4_wrapper;
+
+#[path = "llama4_layer_state_tests.rs"]
+mod layer_state_tests;

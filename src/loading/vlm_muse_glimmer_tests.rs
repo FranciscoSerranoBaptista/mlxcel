@@ -241,6 +241,7 @@ fn published_weight_roots_match_checkpoint_index_keys() {
 
 #[test]
 fn synthetic_muse_vlm_builder_exposes_typed_methods() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_vlm_model(vec![7, 8]);
 
     assert_eq!(model.image_token_id(), MUSE_GLIMMER_IMAGE_TOKEN_ID);
@@ -298,7 +299,7 @@ fn muse_glimmer_loaded_model_delegates_text_and_runtime_capabilities() {
     );
     assert_eq!(LanguageModel::sequence_state_layout(&loaded).num_layers, 0);
     assert!(LanguageModel::supports_batching(&loaded));
-    assert!(!LanguageModel::supports_padded_prefill(&loaded));
+    assert!(LanguageModel::supports_padded_prefill(&loaded));
     LanguageModel::prepare_sequence_state(&loaded, SequenceId::from_raw(11));
     LanguageModel::release_sequence_state_by_id(&loaded, SequenceId::from_raw(11));
     LanguageModel::reset_runtime_state(&loaded);

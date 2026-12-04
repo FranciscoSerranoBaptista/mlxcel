@@ -52,6 +52,7 @@ pub const CLASSIFIED_SERVER_CONFIG_FIELDS: &[&str] = &[
     "reasoning_budget_message",
     "api_keys",
     "decode_timeout_seconds",
+    "stall_timeout_seconds",
     "sleep_idle_seconds",
     "api_prefix",
     "sse_ping_interval",
@@ -123,6 +124,7 @@ pub const CLASSIFIED_SERVER_CONFIG_FIELDS: &[&str] = &[
     "prefill_chunk_size",
     "prefill_chunk_size_contended",
     "prefill_grant_interval",
+    "max_num_batched_tokens",
     "enable_preemption",
     "preemption_policy",
     "no_batch",
@@ -146,6 +148,7 @@ pub const CLASSIFIED_SERVER_CONFIG_FIELDS: &[&str] = &[
     "max_kv_size",
     "context_shift",
     "n_keep",
+    "swa_full",
     "kv_cache_budget",
     "kv_admission_watermark",
     "enable_vlm_prefix_cache",
@@ -156,6 +159,7 @@ pub const CLASSIFIED_SERVER_CONFIG_FIELDS: &[&str] = &[
     "serving_bind",
     "cluster_auth",
     "max_denoising_steps",
+    "diffusing_interval",
     "diffusion_sampler",
     "diffusion_threshold",
     "loop_detection",
@@ -474,6 +478,7 @@ fn read_only_reason(field: &str) -> &'static str {
         | "default_logit_bias" => UNSUPPORTED_LIVE_REASON,
         "gcp"
         | "api_keys"
+        | "stall_timeout_seconds"
         | "api_prefix"
         | "enable_slots_endpoint"
         | "enable_props_endpoint"
@@ -501,6 +506,7 @@ fn read_only_reason(field: &str) -> &'static str {
         | "prefill_chunk_size"
         | "prefill_chunk_size_contended"
         | "prefill_grant_interval"
+        | "max_num_batched_tokens"
         | "enable_preemption"
         | "preemption_policy"
         | "no_batch"
@@ -521,6 +527,7 @@ fn read_only_reason(field: &str) -> &'static str {
         | "kv_unified"
         | "context_shift"
         | "n_keep"
+        | "swa_full"
         | "kv_cache_budget"
         | "kv_admission_watermark"
         | "enable_vlm_prefix_cache" => SCHEDULER_REASON,
@@ -532,7 +539,9 @@ fn read_only_reason(field: &str) -> &'static str {
         | "draft_kind"
         | "draft_block_size"
         | "prompt_lookup_max_batch"
-        | "sleep_idle_seconds" => WORKER_REASON,
+        | "sleep_idle_seconds"
+        // The diffusion worker takes its progress-update interval at spawn.
+        | "diffusing_interval" => WORKER_REASON,
         _ => MODEL_REASON,
     }
 }
@@ -547,6 +556,7 @@ fn read_only_value(config: &ServerConfig, field: &str) -> Value {
         "skip_chat_parsing" => json!(config.skip_chat_parsing),
         "no_prefill_assistant" => json!(config.no_prefill_assistant),
         "reasoning_budget_message" => json!(config.reasoning_budget_message),
+        "stall_timeout_seconds" => json!(config.stall_timeout_seconds),
         "sleep_idle_seconds" => json!(config.sleep_idle_seconds),
         "api_keys" => json!({
             "configured": !config.api_keys.is_empty(),
@@ -647,6 +657,7 @@ fn read_only_value(config: &ServerConfig, field: &str) -> Value {
         "prefill_chunk_size" => json!(config.prefill_chunk_size),
         "prefill_chunk_size_contended" => json!(config.prefill_chunk_size_contended),
         "prefill_grant_interval" => json!(config.prefill_grant_interval),
+        "max_num_batched_tokens" => json!(config.max_num_batched_tokens),
         "enable_preemption" => json!(config.enable_preemption),
         "preemption_policy" => json!(config.preemption_policy.as_str()),
         "no_batch" => json!(config.no_batch),
@@ -671,6 +682,7 @@ fn read_only_value(config: &ServerConfig, field: &str) -> Value {
         "max_kv_size" => json!(config.max_kv_size),
         "context_shift" => json!(config.context_shift),
         "n_keep" => json!(config.n_keep),
+        "swa_full" => json!(config.swa_full),
         "kv_cache_budget" => values::kv_cache_budget(config.kv_cache_budget),
         "kv_admission_watermark" => json!(config.kv_admission_watermark),
         "enable_vlm_prefix_cache" => json!(config.enable_vlm_prefix_cache),
@@ -698,6 +710,7 @@ fn read_only_value(config: &ServerConfig, field: &str) -> Value {
         // ClusterAuth handle contains derived secret material and must never
         // enter the settings response.
         "cluster_auth" => json!({"configured": config.cluster_auth.is_some()}),
+        "diffusing_interval" => json!(config.diffusing_interval),
         "model_is_gemma4_family" => json!(config.model_is_gemma4_family),
         _ => unreachable!("read-only ServerConfig field missing from schema: {field}"),
     }
@@ -718,9 +731,11 @@ fn read_only_kind(field: &str) -> KnobKind {
         | "no_batch"
         | "enable_vlm_prefix_cache"
         | "context_shift"
+        | "swa_full"
         | "model_is_gemma4_family"
         | "default_adaptive_p_named" => KnobKind::Bool,
-        "context_size"
+        "stall_timeout_seconds"
+        | "context_size"
         | "context_size_total"
         | "n_parallel"
         | "n_keep"
@@ -739,7 +754,8 @@ fn read_only_kind(field: &str) -> KnobKind {
         | "prefill_chunk_size_contended"
         | "max_batch_prefill"
         | "vision_cache_size"
-        | "video_max_frames" => KnobKind::Int,
+        | "video_max_frames"
+        | "diffusing_interval" => KnobKind::Int,
         "model_aliases"
         | "model_tags"
         | "prefill_peers"
@@ -751,6 +767,7 @@ fn read_only_kind(field: &str) -> KnobKind {
         | "draft_block_size"
         | "embedding_max_length"
         | "prefill_grant_interval"
+        | "max_num_batched_tokens"
         | "explicit_max_kv_size"
         | "max_batch_prefill_tokens"
         | "max_kv_size"

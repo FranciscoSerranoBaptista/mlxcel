@@ -40,7 +40,7 @@ use axum::{
 use crate::server::AppState;
 use crate::server::anthropic_translator::{
     AnthropicTranslated, anthropic_request_to_chat, anthropic_stop_reason, apply_stop_sequences,
-    build_content_blocks, parsed_call_to_tool_use, short_uuid, thinking_enabled,
+    build_content_blocks, short_uuid, thinking_enabled,
 };
 use crate::server::chat_request::{
     prepare_chat_request_with_cache_and_video_allowlist, request_has_effective_input,
@@ -49,14 +49,15 @@ use crate::server::config::ReasoningBudgetOverride;
 use crate::server::model_provider::{ChatWorkerGoneError, QueueFullError};
 use crate::server::streaming::sse_response;
 use crate::server::streaming_anthropic::{
-    AnthropicBlockEmitter, AnthropicMessageStart, anthropic_sse_channel_resumable,
+    AnthropicBlockEmitter, AnthropicMessageStart, AnthropicToolStream,
+    anthropic_sse_channel_resumable,
 };
 use crate::server::thinking_budget::{pick_budget_alias, resolve_request_budget};
 use crate::server::tool_calls;
 use crate::server::tool_calls::stream_filter::StreamFilter;
 use crate::server::types::anthropic_request::AnthropicRequest;
 use crate::server::types::anthropic_response::{
-    AnthropicErrorResponse, AnthropicMessageResponse, AnthropicResponseBlock, AnthropicUsage,
+    AnthropicErrorResponse, AnthropicMessageResponse, AnthropicUsage,
 };
 use crate::server::types::anthropic_stream::{
     AnthropicMessageDeltaBody, AnthropicMessageDeltaUsage, AnthropicStreamError,
@@ -323,6 +324,40 @@ pub async fn anthropic_messages(
     }
 }
 
+/// The scheduler stopped the sequence at the per-slot context bound rather
+/// than at the token budget, which Anthropic reports as
+/// `model_context_window_exceeded` even when the route did not clamp (a body
+/// with media, or a prompt the local count underestimated).
+fn stopped_at_context_window(stop_kind: &crate::server::model_provider::StopKind) -> bool {
+    matches!(
+        stop_kind,
+        crate::server::model_provider::StopKind::ContextExhausted
+    )
+}
+
+/// Leave an exhausted window to scheduler admission for the normal context-size error.
+fn clamp_anthropic_max_tokens(
+    max_tokens: &mut usize,
+    window: Option<usize>,
+    context_shift: bool,
+    carries_media: bool,
+    prompt_tokens: impl FnOnce() -> Option<usize>,
+) -> bool {
+    if context_shift || carries_media {
+        return false;
+    }
+    let Some(window) = window else { return false };
+    let Some(prompt_tokens) = prompt_tokens() else {
+        return false;
+    };
+    let room = window.saturating_sub(prompt_tokens);
+    if room == 0 || room >= *max_tokens {
+        return false;
+    }
+    *max_tokens = room;
+    true
+}
+
 async fn non_stream_messages(
     state: AppState,
     live: std::sync::Arc<crate::server::LiveSettings>,
@@ -357,7 +392,7 @@ async fn non_stream_messages(
         &render_request,
         live.chat_template_kwargs.as_ref(),
         prompt_cache_enabled,
-        state.should_render_history_boundary_snapshot(),
+        state.history_boundary_render(),
         state.prefill_assistant(),
         &state.thinking_markers,
         &state.video_dir_allowlist,
@@ -381,6 +416,20 @@ async fn non_stream_messages(
         &state.config,
         &live,
         amplified,
+    );
+    let limited_by_context = clamp_anthropic_max_tokens(
+        &mut options.max_tokens,
+        state.config.max_kv_size,
+        state.config.context_shift,
+        prepared.carries_media(),
+        || {
+            super::prompt_inspection::count_text_prompt_tokens(
+                &state,
+                &prepared.prompt,
+                prepared.prompt_token_ids.as_deref(),
+            )
+            .ok()
+        },
     );
     options.priority = priority;
     // per-request Gemma 4 image soft-token budget, resolved and validated from
@@ -457,22 +506,39 @@ async fn non_stream_messages(
 
     // Parse tool calls and recover the visible/reasoning split using the
     // shared chat helpers.
-    let parsed_tools = if tool_calls::should_parse_tool_calls(&translated.chat_request) {
-        Some(tool_calls::parse_tool_calls_with_context(
-            &result.text,
+    let parse_tools = tool_calls::should_parse_tool_calls(&translated.chat_request);
+    let truncated = parse_tools
+        .then(|| tool_calls::inkling_output_at_limit(&result.text, &result.finish_reason))
+        .flatten();
+    let output = truncated.unwrap_or(&result.text);
+    let parsed_tools = if parse_tools {
+        let mut parsed = tool_calls::parse_tool_calls_with_context(
+            output,
             translated.chat_request.tools.as_deref(),
             primed_open_thinking,
-        ))
+        );
+        if translated.chat_request.parallel_tool_calls == Some(false) {
+            parsed.tool_calls.truncate(1);
+        }
+        Some(parsed)
     } else {
         None
     };
+    if let Some(parsed) = &parsed_tools
+        && parsed.failed(&result.finish_reason)
+    {
+        return AnthropicErrorResponse::api_error(format!(
+            "tool_call_parse_error: {}",
+            parsed.errors[0]
+        ))
+        .into_response();
+    }
     let parsed_tool_calls = parsed_tools
         .as_ref()
         .filter(|p| p.has_tool_calls())
-        .map(|p| p.tool_calls.clone());
+        .map(|p| p.tool_calls.as_slice());
 
-    let (visible_text, reasoning_text) =
-        split_visible_reasoning(&result.text, parsed_tools.as_ref());
+    let (visible_text, reasoning_text) = split_visible_reasoning(output, parsed_tools.as_ref());
     // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, only for a tokenizer
     // that defines it, as the streaming filter does.
     let visible_text = if tool_calls::answer_wrapper_enabled(&state.tokenizer) {
@@ -487,7 +553,7 @@ async fn non_stream_messages(
     // only becomes visible after reasoning/tool splitting, and it can no longer
     // find a scheduler-truncated match because the string is gone from the text.
     // Skip both when tool calls were produced.
-    let (final_text, stop_sequence) = if parsed_tool_calls.is_some() {
+    let (final_text, stop_sequence) = if parsed_tool_calls.is_some() || truncated.is_some() {
         (visible_text, None)
     } else {
         let (text, matched) =
@@ -515,15 +581,17 @@ async fn non_stream_messages(
     let content_blocks = build_content_blocks(
         &final_text,
         reasoning_text.as_deref(),
-        parsed_tool_calls.as_deref(),
+        parsed_tool_calls,
         include_thinking,
     );
     let stop_reason = anthropic_stop_reason(
         &result.finish_reason,
-        parsed_tool_calls.is_some(),
+        parsed_tool_calls.is_some() && truncated.is_none(),
         stop_sequence.as_deref(),
+        limited_by_context || stopped_at_context_window(&result.stop_kind),
     );
 
+    let stop_sequence = stop_sequence.filter(|_| stop_reason == "stop_sequence");
     let response = AnthropicMessageResponse::new(
         format!("msg_{}", short_uuid()),
         content_blocks,
@@ -574,7 +642,7 @@ async fn stream_messages(
         &render_request,
         live.chat_template_kwargs.as_ref(),
         prompt_cache_enabled,
-        state.should_render_history_boundary_snapshot(),
+        state.history_boundary_render(),
         state.prefill_assistant(),
         &state.thinking_markers,
         &state.video_dir_allowlist,
@@ -597,7 +665,7 @@ async fn stream_messages(
         &prepared.prompt,
         prepared.prompt_token_ids.as_deref(),
     )
-    .unwrap_or(0);
+    .ok();
     let defer_message_start = prepared.carries_media();
 
     // Loop-detection amplifier signal (issue #967): the Anthropic Messages
@@ -614,6 +682,14 @@ async fn stream_messages(
         &live,
         amplified,
     );
+    let limited_by_context = clamp_anthropic_max_tokens(
+        &mut options.max_tokens,
+        state.config.max_kv_size,
+        state.config.context_shift,
+        defer_message_start,
+        || local_prompt_tokens,
+    );
+    let local_prompt_tokens = local_prompt_tokens.unwrap_or(0);
     options.priority = priority;
     // per-request Gemma 4 image soft-token budget, resolved and validated from
     // the translated `image_url` content parts. `None` when unset.
@@ -665,6 +741,7 @@ async fn stream_messages(
     let model_id_for_task = model_id.clone();
     let stop_sequences = request.stop_sequences.clone();
     let parse_tools = tool_calls::should_parse_tool_calls(&translated.chat_request);
+    let allow_parallel_calls = translated.chat_request.parallel_tool_calls != Some(false);
     let tools_for_parser = if parse_tools {
         translated.chat_request.tools.clone()
     } else {
@@ -714,33 +791,20 @@ async fn stream_messages(
             super::slots::slot_params_json(&options, true),
             Some(options.max_tokens as i64),
         );
-        let accumulated_raw = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let acc_clone = accumulated_raw.clone();
-        // A primed prompt starts the filter inside the thinking block, so the
-        // close-only trace streams as reasoning rather than answer text
-        // (#2123), matching the non-streaming split.
-        let stream_filter = std::sync::Arc::new(std::sync::Mutex::new(
-            if primed_open_thinking {
-                StreamFilter::new_primed_open_thinking()
-            } else {
-                StreamFilter::new()
-            }
-            // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, as non-streamed.
-            .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer)),
-        ));
-        let filter_for_callback = stream_filter.clone();
-        let emitter = std::sync::Arc::new(std::sync::Mutex::new(AnthropicBlockEmitter::new()));
-        let emitter_for_callback = emitter.clone();
-        let sender_clone = sender.clone();
-        // Accumulated visible text (post-filter) for the stop-sequence scan.
-        let visible_acc = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let visible_for_callback = visible_acc.clone();
-        // Accumulated `thinking` deltas, for the reasoning re-echo record
-        // (#2118). Only appended to when a thinking block is streamed and the
-        // request has an echo scope.
+        let mut full_raw = String::new();
+        let mut stream_filter = if primed_open_thinking {
+            StreamFilter::new_primed_open_thinking()
+        } else {
+            StreamFilter::new()
+        }
+        .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer));
+        let mut call_stream = tools_for_parser.as_deref().map(|tools| {
+            AnthropicToolStream::new(tools, primed_open_thinking, allow_parallel_calls)
+        });
+        let mut emitter = AnthropicBlockEmitter::new();
+        let mut visible_acc = String::new();
         let record_thinking = include_thinking && echo_scope.is_some();
-        let thinking_acc = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let thinking_for_callback = thinking_acc.clone();
+        let mut thinking_acc = String::new();
 
         let result = state
             .model_provider
@@ -757,36 +821,28 @@ async fn stream_messages(
                 |token, _lp| {
                     message_start.send(local_prompt_tokens);
                     slot.on_token(&token);
-                    if let Ok(mut acc) = acc_clone.lock() {
-                        acc.push_str(&token);
-                    }
-                    let emit = filter_for_callback
-                        .lock()
-                        .ok()
-                        .map(|mut f| f.feed(&token))
-                        .unwrap_or_default();
-
-                    if let Ok(mut em) = emitter_for_callback.lock() {
-                        // Reasoning chunk → thinking block (only when extended
-                        // thinking was requested; otherwise the reasoning is
-                        // dropped from the visible stream, matching upstream).
+                    full_raw.push_str(&token);
+                    // Keep content and reasoning messages ordered when one decoded
+                    // fragment contains more than one Inkling message.
+                    for part in token.split_inclusive("<|end_message|>") {
+                        let emit = stream_filter.feed(part);
                         if include_thinking
                             && let Some(reasoning) = emit.reasoning.filter(|s| !s.is_empty())
                         {
-                            if record_thinking && let Ok(mut t) = thinking_for_callback.lock() {
-                                t.push_str(&reasoning);
+                            if record_thinking {
+                                thinking_acc.push_str(&reasoning);
                             }
-                            em.open_thinking(&sender_clone);
-                            em.emit_thinking_delta(&sender_clone, reasoning);
+                            emitter.open_thinking(&sender);
+                            emitter.emit_thinking_delta(&sender, reasoning);
                         }
-
                         if let Some(text) = emit.content.filter(|s| !s.is_empty()) {
-                            if let Ok(mut v) = visible_for_callback.lock() {
-                                v.push_str(&text);
-                            }
-                            em.open_text(&sender_clone);
-                            em.emit_text_delta(&sender_clone, text);
+                            visible_acc.push_str(&text);
+                            emitter.open_text(&sender);
+                            emitter.emit_text_delta(&sender, text);
                         }
+                    }
+                    if let Some(streamer) = &mut call_stream {
+                        streamer.feed(&token);
                     }
                 },
                 |stats| {
@@ -804,29 +860,18 @@ async fn stream_messages(
         });
 
         // Flush any buffered content out of the stream filter.
-        let trailing = stream_filter
-            .lock()
-            .ok()
-            .map(|mut f| f.flush())
-            .unwrap_or_default();
-        if include_thinking
-            && let Some(reasoning) = trailing.reasoning.filter(|s| !s.is_empty())
-            && let Ok(mut em) = emitter.lock()
-        {
-            if record_thinking && let Ok(mut t) = thinking_acc.lock() {
-                t.push_str(&reasoning);
+        let trailing = stream_filter.flush();
+        if include_thinking && let Some(reasoning) = trailing.reasoning.filter(|s| !s.is_empty()) {
+            if record_thinking {
+                thinking_acc.push_str(&reasoning);
             }
-            em.open_thinking(&sender);
-            em.emit_thinking_delta(&sender, reasoning);
+            emitter.open_thinking(&sender);
+            emitter.emit_thinking_delta(&sender, reasoning);
         }
-        if let Some(text) = trailing.content.filter(|s| !s.is_empty())
-            && let Ok(mut em) = emitter.lock()
-        {
-            if let Ok(mut v) = visible_acc.lock() {
-                v.push_str(&text);
-            }
-            em.open_text(&sender);
-            em.emit_text_delta(&sender, text);
+        if let Some(text) = trailing.content.filter(|s| !s.is_empty()) {
+            visible_acc.push_str(&text);
+            emitter.open_text(&sender);
+            emitter.emit_text_delta(&sender, text);
         }
 
         if let Ok(r) = &result {
@@ -841,9 +886,7 @@ async fn stream_messages(
             Ok(r) => r,
             Err(err) => {
                 let queue_full = err.downcast_ref::<QueueFullError>().is_some();
-                if let Ok(mut em) = emitter.lock() {
-                    em.close_open_block(&sender);
-                }
+                emitter.close_open_block(&sender);
                 let _ = sender.send_event(&AnthropicStreamEvent::Error {
                     error: AnthropicStreamError {
                         error_type: if queue_full {
@@ -870,73 +913,63 @@ async fn stream_messages(
             result.generation_time_ms,
         );
 
-        // Close any still-open text/thinking block before tool_use blocks.
-        if let Ok(mut em) = emitter.lock() {
-            em.close_open_block(&sender);
-        }
-
-        // Parse tool calls from the full raw output.
-        let full_raw = accumulated_raw
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let parsed_tools = if parse_tools {
-            Some(tool_calls::parse_tool_calls_with_context(
+        // An unclosed invoke at the generation limit is not a completed
+        // call, even when its JSON body happened to be complete.
+        let outcome = call_stream.map_or(Ok((false, false)), |streamer| {
+            streamer.finish(
                 &full_raw,
-                tools_for_parser.as_deref(),
-                primed_open_thinking,
-            ))
-        } else {
-            None
-        };
-        let parsed_calls = parsed_tools
-            .as_ref()
-            .filter(|p| p.has_tool_calls())
-            .map(|p| p.tool_calls.clone());
+                &result.finish_reason,
+                &message_id,
+                &sender,
+                &mut emitter,
+            )
+        });
+        emitter.close_open_block(&sender);
 
-        if let Some(calls) = parsed_calls.as_ref()
-            && let Ok(mut em) = emitter.lock()
-        {
-            for call in calls {
-                let block = parsed_call_to_tool_use(call);
-                if let AnthropicResponseBlock::ToolUse { id, name, input } = block {
-                    let input_json = serde_json::to_string(&input).unwrap_or_default();
-                    em.emit_tool_use(&sender, id, name, &input_json);
-                }
+        let (has_tool_calls, truncated) = match outcome {
+            Ok(outcome) => outcome,
+            Err(detail) => {
+                let _ = sender.send_event(&AnthropicStreamEvent::Error {
+                    error: AnthropicStreamError {
+                        error_type: "api_error".to_string(),
+                        message: format!("tool_call_parse_error: {detail}"),
+                    },
+                });
+                return;
             }
-        }
+        };
 
         // Stop-sequence detection on the visible text (skip when tool calls
         // were produced, mirroring upstream). The scheduler's own match wins
         // when it fired, because it truncated the streamed text and the string
         // is no longer present to be found here (issue #1466).
-        let stop_sequence = if parsed_calls.is_some() {
+        let stop_sequence = if has_tool_calls || truncated {
             None
         } else {
-            let visible = visible_acc.lock().map(|g| g.clone()).unwrap_or_default();
-            apply_stop_sequences(&visible, stop_sequences.as_deref())
+            apply_stop_sequences(&visible_acc, stop_sequences.as_deref())
                 .1
                 .or_else(|| result.stop_kind.word().map(str::to_string))
         };
 
         let stop_reason = anthropic_stop_reason(
             &result.finish_reason,
-            parsed_calls.is_some(),
+            has_tool_calls && !truncated,
             stop_sequence.as_deref(),
+            limited_by_context || stopped_at_context_window(&result.stop_kind),
         );
+
+        let stop_sequence = stop_sequence.filter(|_| stop_reason == "stop_sequence");
 
         // Remember the streamed `thinking` block for a follow-up that echoes
         // only the text block (#2118), from exactly the deltas the client
         // received; see the non-streaming arm for what is skipped.
-        if record_thinking && parsed_calls.is_none() {
-            let visible = visible_acc.lock().map(|g| g.clone()).unwrap_or_default();
-            let thinking = thinking_acc.lock().map(|g| g.clone()).unwrap_or_default();
+        if record_thinking && !has_tool_calls {
             crate::server::reasoning_echo::record_reply(
                 &state,
                 echo_scope.as_ref(),
                 &translated.chat_request.messages,
-                &visible,
-                Some(&thinking),
+                &visible_acc,
+                Some(&thinking_acc),
             );
         }
 
@@ -1140,11 +1173,32 @@ mod tests {
             tool_calls: Vec::new(),
             content: String::new(),
             reasoning_content: Some("analysis scratchpad".to_string()),
+            errors: Vec::new(),
         };
         let (visible, reasoning) =
             split_visible_reasoning("<|channel|>analysis<|message|>x", Some(&parsed));
         assert_eq!(visible, "");
         assert_eq!(reasoning.as_deref(), Some("analysis scratchpad"));
+    }
+
+    #[test]
+    fn anthropic_clamps_only_to_positive_remaining_text_context() {
+        for (window, prompt, shift, media, expected) in [
+            (Some(4096), 100, false, false, 128),
+            (Some(4096), 3968, false, false, 128),
+            (Some(4096), 4000, false, false, 96),
+            (Some(4096), 4000, true, false, 128),
+            (Some(4096), 4000, false, true, 128),
+            (Some(4096), 4096, false, false, 128),
+            (Some(4096), 4100, false, false, 128),
+            (None, 4000, false, false, 128),
+        ] {
+            let mut max_tokens = 128;
+            let limited =
+                clamp_anthropic_max_tokens(&mut max_tokens, window, shift, media, || Some(prompt));
+            assert_eq!(max_tokens, expected);
+            assert_eq!(limited, expected < 128);
+        }
     }
 
     // -- no-effective-input rejection (issue #805), exercised on the

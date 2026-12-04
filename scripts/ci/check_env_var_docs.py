@@ -135,6 +135,13 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_MLX_COMMIT",
         "MLXCEL_ROCM_ARCHITECTURES",
     )),
+    ("build-internal: set by the root build script (build_support/"
+     "webui_bundle.rs) through cargo:rustc-env to the WebUI asset tree it "
+     "selected and read with env!; MLXCEL_REQUIRE_WEBUI_BUNDLE is the "
+     "documented input (#3683)", (
+        "MLXCEL_WEBUI_ASSETS_DIR",
+        "MLXCEL_WEBUI_REAL_BUNDLE",
+    )),
     ("build-internal: a CMake option the mlxcel-core build script sets from "
      "the Cargo profile (config.define), which compiles the PTX disk cache's "
      "test-only hook into jit_module.cpp; not an environment variable", (
@@ -171,6 +178,11 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "Jamba StableHLO goldens", (
         "MLXCEL_FREEZE_JAMBA",
     )),
+    ("fixture-authoring: makes a #[cfg(test)] test in "
+     "mlxcel-xla/src/emitter/rwkv7_tests.rs rewrite the committed "
+     "RWKV7 StableHLO goldens", (
+        "MLXCEL_FREEZE_RWKV7",
+    )),
     ("test-only: original checkpoint path for the ignored Falcon-H1 "
      "shape-validation test in mlxcel-xla/src/emitter/falcon_h1_tests.rs", (
         "MLXCEL_FALCON_H1_MODEL",
@@ -184,12 +196,29 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "shape-validation test in mlxcel-xla/src/emitter/plamo2_tests.rs", (
         "MLXCEL_PLAMO2_MODEL",
     )),
+    ("fixture-authoring: makes a #[cfg(test)] test in "
+     "mlxcel-xla/src/emitter/recurrent_gemma_tests.rs rewrite the committed "
+     "RecurrentGemma StableHLO goldens", (
+        "MLXCEL_FREEZE_RECURRENT_GEMMA",
+    )),
+    ("test-only: original checkpoint path for the ignored RecurrentGemma "
+     "shape-validation test in mlxcel-xla/src/emitter/recurrent_gemma_tests.rs", (
+        "MLXCEL_RECURRENTGEMMA_MODEL",
+    )),
+    ("fixture-authoring: makes a #[cfg(test)] test in "
+     "mlxcel-xla/src/emitter/kimi_linear_tests.rs rewrite the committed "
+     "Kimi-Linear StableHLO goldens", (
+        "MLXCEL_FREEZE_KIMI_LINEAR",
+    )),
     ("fixture-authoring: input or output of the opt-in #[ignore] StableHLO "
      "graph-dump tests in mlxcel-xla/src/emitter/mod.rs", (
         "MLXCEL_DUMP_CONFIG",
         "MLXCEL_DUMP_DIR",
         "MLXCEL_DUMP_OUT",
         "MLXCEL_DUMP_PACKED_EXPERTS",
+        "MLXCEL_DELTA_GATE",
+        "MLXCEL_DELTA_MODE",
+        "MLXCEL_DELTA_T",
         "MLXCEL_MOE_DISPATCH",
         "MLXCEL_MOE_N",
         "MLXCEL_SSM_MODE",
@@ -214,6 +243,7 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (_TEST_CHILD, (
         "MLXCEL_CLI_ADAPTIVE_PREFILL_TEST_CHILD",
         "MLXCEL_CLI_PREFILL_CHUNK_TEST_CHILD",
+        "MLXCEL_EMBEDDING_SNAPSHOT_TEST_CHILD",
         "MLXCEL_PREFILL_CHUNK_TEST_CHILD",
         "MLXCEL_RESTART_TEST_DIR",
         "MLXCEL_RESTART_TEST_PHASE",
@@ -287,9 +317,19 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_TEST_GLM_MTP_STEPS",
         "MLXCEL_TEST_GLM_MTP_TARGET",
     )),
+    ("test-only: base-checkpoint directory of the Qwen 3.5 bundled-MTP "
+     "real-checkpoint gate in drafter/qwen3_5_mtp/tests.rs", (
+        "MLXCEL_TEST_QWEN35_MTP_BASE",
+    )),
     ("test-only: checkpoint directory of the FLUX.2 real-checkpoint parity "
      "tests in imagegen/flux2/parity_tests.rs", (
         "MLXCEL_TEST_FLUX2_DIR",
+    )),
+    ("test-only: package and upstream-oracle directories of the FLUX.3 "
+     "real-checkpoint parity tests in imagegen/flux3/parity_tests.rs, "
+     "documented in docs/image-generation.md", (
+        "MLXCEL_TEST_FLUX3_DIR",
+        "MLXCEL_FLUX3_ORACLE_DIR",
     )),
     ("test-only: checkpoint directory and upstream step-0 tensor file of the "
      "Bonsai real-checkpoint parity tests in imagegen/bonsai/parity_tests.rs", (
@@ -385,10 +425,15 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("test-only: checkpoint, image or device input of an opt-in real-model "
      "test in a *_tests.rs or tests.rs module", (
+        "MLXCEL_BUDGET_TEST_MODEL",
         "MLXCEL_FLOOR_MODEL",
         "MLXCEL_GEMMA3_MODEL",
         "MLXCEL_LLAMA3_MODEL",
         "MLXCEL_QWEN3_MODEL",
+        "MLXCEL_DECODE_GRAPHS_MODEL",
+        "MLXCEL_DECODE_GRAPHS_FP8",
+        "MLXCEL_STEP_INPUTS_MODEL",
+        "MLXCEL_STEP_INPUTS_FP8",
         "MLXCEL_TEST_GRANITE_DOCLING_TOKENIZER",
         "MLXCEL_TEST_GRANITE_VISION_DIR",
         "MLXCEL_TEST_INDIC_LAYOUT_DIR",

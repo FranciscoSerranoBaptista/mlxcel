@@ -19,7 +19,7 @@
 //!
 //! Used by: routes/chat, tool_calls::mod
 
-use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
+use super::types::{ToolCallFormat, ToolCallParseResult};
 use super::{atem, deepseek_v4, formats, inkling};
 use crate::server::types::request::Tool;
 
@@ -66,10 +66,14 @@ pub(super) const THINKING_MARKER_PAIRS: [(&str, &str); 10] = [
 ];
 
 fn has_inkling_primed_boundary(text: &str) -> bool {
-    text.find("<|end_message|>").is_some_and(|close| {
-        let answer = &text[close + "<|end_message|>".len()..];
-        answer.contains("<|message_model|>") && answer.contains("<|content_text|>")
-    })
+    let Some((first, rest)) = text.split_once(inkling::END_MESSAGE) else {
+        return false;
+    };
+    // An explicitly opened text segment is an answer, not a scratchpad the
+    // prompt opened. Preserve it when a second answer segment follows.
+    !first.contains("<|content_text|>")
+        && rest.contains(inkling::MESSAGE)
+        && rest.contains("<|content_text|>")
 }
 
 fn strip_thinking(text: &str) -> String {
@@ -566,22 +570,55 @@ pub fn parse_tool_calls_with_context(
     tools: Option<&[Tool]>,
     primed_open_thinking: bool,
 ) -> ToolCallParseResult {
+    parse_with_origins(raw_output, tools, primed_open_thinking, |_| {})
+}
+
+/// Streaming routes keep origins alongside the final parse, not in the public call records.
+pub(crate) fn parse_tool_calls_for_stream(
+    raw_output: &str,
+    tools: Option<&[Tool]>,
+    primed_open_thinking: bool,
+) -> (ToolCallParseResult, Vec<usize>) {
+    let mut origins = Vec::new();
+    let parsed = parse_with_origins(raw_output, tools, primed_open_thinking, |start| {
+        origins.push(start);
+    });
+    (parsed, origins)
+}
+
+fn parse_with_origins(
+    raw_output: &str,
+    tools: Option<&[Tool]>,
+    primed_open_thinking: bool,
+    mut record_origin: impl FnMut(usize),
+) -> ToolCallParseResult {
     // Inkling (#3228) closes thinking and invoke messages with the same
     // `<|end_message|>`, so its calls are taken from the raw output before the
     // thinking pass, which would otherwise pair a thinking open with the
     // close of a later call. The rest goes through the usual cleanup.
-    if let Some((calls, rest)) = inkling::extract_calls(raw_output) {
-        let calls = match tools {
-            Some(tools) => filter_by_tools(calls, tools),
-            None => calls,
-        };
-        if !calls.is_empty() {
-            return ToolCallParseResult {
-                format: Some(ToolCallFormat::Inkling),
-                tool_calls: calls,
-                content: clean_content_markers(strip_thinking(&rest).trim()),
-                reasoning_content: None,
-            };
+    if raw_output.contains(inkling::INVOKE) {
+        let names = tools.map(|tools| tools.iter().map(|t| t.function.name.as_str()).collect());
+        let (calls, rest, errors) = inkling::extract_calls(raw_output, |call, start| {
+            if let Some(names) = &names {
+                let Some(name) = resolve_tool_name(&call.name, names) else {
+                    return false;
+                };
+                call.name = name.to_string();
+            }
+            record_origin(start);
+            true
+        });
+        if !calls.is_empty() || (declares_tools(tools) && !errors.is_empty()) {
+            return report_errors(
+                ToolCallParseResult {
+                    errors,
+                    format: Some(ToolCallFormat::Inkling),
+                    tool_calls: calls,
+                    content: clean_content_markers(strip_thinking(&rest).trim()),
+                    reasoning_content: None,
+                },
+                tools,
+            );
         }
     }
 
@@ -606,105 +643,19 @@ pub fn parse_tool_calls_with_context(
     // to `content` and the `tools` section to tool calls, so returning its
     // result unconditionally is what keeps XTML markup out of the content on
     // the no-tool-call path.
-    if let Some(mut result) = formats::try_kimi_k3(text) {
-        if let Some(tools) = tools {
-            result.tool_calls = filter_by_tools(result.tool_calls, tools);
-        }
-        return result;
+    if let Some(result) = formats::try_kimi_k3(text).or_else(|| formats::try_harmony(text)) {
+        return finish_parse(result, tools);
     }
 
-    // Harmony (GPT-OSS) is handled up front, ahead of the single-purpose
-    // parsers below. Unlike them it owns the whole channel stream: it routes the
-    // `analysis` channel to `reasoning_content` and strips the channel markup
-    // from `content` even when the model answers directly without a tool call.
-    // Returning its result unconditionally (when the distinctive `<|channel|>`
-    // markers are present) is what prevents that markup from leaking through the
-    // fall-through cleaner in the no-tool-call case.
-    if let Some(mut result) = formats::try_harmony(text) {
-        if let Some(tools) = tools {
-            result.tool_calls = filter_by_tools(result.tool_calls, tools);
-        }
-        return result;
-    }
-
-    // ATEM (Muse/Onyx) is namespaced and must be claimed before generic XML
-    // formats. The Muse template's `<atem:invoke name=...>` shape intentionally
-    // resembles MiniMax-M2's `<invoke name=...>` grammar, so ATEM gets the first
-    // chance to own namespaced Muse output.
-    if let Some(mut result) = atem::try_atem(text) {
-        if let Some(tools) = tools {
-            result.tool_calls = filter_by_tools(result.tool_calls, tools);
-        }
-        if result.has_tool_calls() {
-            return result;
-        }
-    }
-
-    // DeepSeek-V4 DSML (#3205). Its `<｜DSML｜tool_calls>` opener (U+FF5C
-    // fullwidth bars) is unique to the family, so it declines cleanly on
-    // every other format's output. It runs before MiniMax M3 and the marker
-    // loop with the same fall-through as ATEM: when its calls filter down to
-    // empty the dispatcher continues, and `clean_content_markers` drops the
-    // block from the content.
-    if let Some(mut result) = deepseek_v4::try_deepseek_v4(text) {
-        if let Some(tools) = tools {
-            result.tool_calls = filter_by_tools(result.tool_calls, tools);
-        }
-        if result.has_tool_calls() {
-            return result;
-        }
-    }
-
-    // MiniMax M3 (namespaced XML). Handled ahead of the marker loop below because
-    // its embedded `<invoke name=` / `<tool_call>` substrings would otherwise be
-    // claimed by the generic marker parsers (`try_minimax_m2`, `try_hermes`) that
-    // run in the loop. Its `]<]minimax[>[` namespace token is highly distinctive,
-    // so it declines (returns `None`) cleanly on any non-M3 output, and this
-    // placement keeps it before the generic JSON parsers (`try_llama3` /
-    // `try_generic_json`). When its calls filter down to empty, execution falls
-    // through to the loop just like a declined parser.
-    if let Some(mut result) = formats::try_minimax_m3(text, tools) {
-        if let Some(tools) = tools {
-            result.tool_calls = filter_by_tools(result.tool_calls, tools);
-        }
-        if result.has_tool_calls() {
-            return result;
-        }
-    }
-
-    // GLM-4.7 generation (glm4_moe / glm4_moe_lite / glm_moe_dsa / glm4v_moe) and
-    // LongCat-Flash emit tool calls in an XML-ish key/value grammar:
-    // `NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>`. Both need the
-    // request tool schema for schema-aware value coercion (a `string`-typed
-    // parameter keeps its raw text), and like try_minimax_m3 they run here ahead
-    // of the marker loop so the loop's generic parsers cannot claim them first.
-    // GLM shares the `<tool_call>` block tags with Hermes; try_glm47 declines
-    // cleanly on a bare `{name, arguments}` JSON body so it falls through to
-    // try_hermes in the loop below (a Hermes call is never misrouted to GLM),
-    // while the non-JSON key/value grammar is claimed here before Hermes sees
-    // it. When calls filter down to empty, execution falls through to the loop
-    // just like a declined parser.
-    if let Some(mut result) = formats::try_glm47(text, tools) {
-        if let Some(tools) = tools {
-            result.tool_calls = filter_by_tools(result.tool_calls, tools);
-        }
-        if result.has_tool_calls() {
-            return result;
-        }
-    }
-
-    if let Some(mut result) = formats::try_longcat(text, tools) {
-        if let Some(tools) = tools {
-            result.tool_calls = filter_by_tools(result.tool_calls, tools);
-        }
-        if result.has_tool_calls() {
-            return result;
-        }
-    }
-
-    // Try each format in order of specificity (most distinctive markers first)
+    // Namespaced grammars precede the generic parsers whose markers they embed.
+    // GLM and Hermes also share wrappers; GLM declines Hermes JSON bodies.
     use FormatParser::{Plain, WithTools};
     let parsers: &[FormatParser] = &[
+        Plain(atem::try_atem),
+        Plain(deepseek_v4::try_deepseek_v4),
+        WithTools(formats::try_minimax_m3),
+        WithTools(formats::try_glm47),
+        WithTools(formats::try_longcat),
         Plain(formats::try_granite), // <response><tool_call>: more specific than bare Hermes
         Plain(formats::try_gemma4),  // <|tool_call>call:...: pipe-delimited, before Hermes
         Plain(formats::try_function_gemma), // <start_function_call>call:... (distinct markers from Gemma 4)
@@ -725,16 +676,22 @@ pub fn parse_tool_calls_with_context(
         Plain(formats::try_command_r), // Action: / Action Input: is the least specific
     ];
 
+    // A request without tools never fails, so a parser that only rejected
+    // regions falls through to the plain-content path, as does an
+    // undelimited Pythonic match whose names are all undeclared: that scan
+    // claims `[name(...)]` anywhere in prose, which is not a call attempt.
     for parser in parsers {
-        if let Some(mut result) = parser.run(text, tools) {
-            // Filter tool calls to only those in the provided tool set
-            if let Some(tools) = tools {
-                result.tool_calls = filter_by_tools(result.tool_calls, tools);
-            }
-            if result.has_tool_calls() {
-                return result;
-            }
+        let Some(result) = parser.run(text, tools) else {
+            continue;
+        };
+        if !result.has_tool_calls() && (!declares_tools(tools) || result.errors.is_empty()) {
+            continue;
         }
+        let result = finish_parse(result, tools);
+        if result.tool_calls.is_empty() && is_prose_pythonic_match(&result, text) {
+            continue;
+        }
+        return result;
     }
 
     // No tool calls found: return cleaned content (thinking blocks and
@@ -745,30 +702,54 @@ pub fn parse_tool_calls_with_context(
     result
 }
 
-/// Filter parsed tool calls to only include functions that exist in the
-/// provided tool definitions.
-///
-/// Names are normalized before matching: if a call name contains a leading
-/// namespace segment (e.g. `functions.get_weather`), the segment up to and
-/// including the first `.` is stripped and the bare name is matched against
-/// the registered tools. The call is emitted with the stripped name when the
-/// match succeeds. The original spelling is kept when neither the full name
-/// nor the stripped name matches any registered tool (in which case the call
-/// is dropped).
-fn filter_by_tools(calls: Vec<ParsedToolCall>, tools: &[Tool]) -> Vec<ParsedToolCall> {
-    let tool_names: std::collections::HashSet<&str> =
-        tools.iter().map(|t| t.function.name.as_str()).collect();
-
-    calls
-        .into_iter()
-        .filter_map(|mut c| {
-            c.name = resolve_tool_name(&c.name, &tool_names)?.to_string();
-            Some(c)
-        })
-        .collect()
+/// Apply request-level validation and log diagnostics once, after format selection.
+fn finish_parse(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> ToolCallParseResult {
+    if let Some(tools) = tools {
+        let names = tools
+            .iter()
+            .map(|tool| tool.function.name.as_str())
+            .collect();
+        result.tool_calls.retain_mut(|call| {
+            if let Some(name) = resolve_tool_name(&call.name, &names) {
+                call.name = name.to_string();
+                true
+            } else {
+                result.errors.push(format!("{UNKNOWN_TOOL}{}", call.name));
+                false
+            }
+        });
+    }
+    report_errors(result, tools)
 }
 
-/// The name [`filter_by_tools`] keeps a call under, or `None` when it drops
+fn declares_tools(tools: Option<&[Tool]>) -> bool {
+    tools.is_some_and(|tools| !tools.is_empty())
+}
+
+/// An undelimited Pythonic scan whose only rejections are undeclared names.
+fn is_prose_pythonic_match(result: &ToolCallParseResult, text: &str) -> bool {
+    result.format == Some(ToolCallFormat::Pythonic)
+        && !text.contains(formats::PYTHONIC_OPEN)
+        && result
+            .errors
+            .iter()
+            .all(|error| error.starts_with(UNKNOWN_TOOL))
+}
+
+const UNKNOWN_TOOL: &str = "unknown tool ";
+
+fn report_errors(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> ToolCallParseResult {
+    if !declares_tools(tools) {
+        result.errors.clear();
+    } else if let Some(format) = result.format {
+        for error in &result.errors {
+            tracing::warn!(%format, %error, "Rejected tool call");
+        }
+    }
+    result
+}
+
+/// The name the request accepts for a call, or `None` when it drops
 /// the call. A bare name that matches a registered tool is kept; otherwise
 /// the leading namespace segment (e.g. `functions.`) is stripped and the rest
 /// kept when it matches. Shared with the incremental streamer (#2396) so a
@@ -848,6 +829,52 @@ mod tests {
         let tools = vec![make_tool("get_weather")];
         let result = parse_tool_calls(output, Some(&tools));
         assert!(!result.has_tool_calls());
+    }
+
+    #[test]
+    fn prose_and_undelimited_calls_without_a_tool_region_stay_content() {
+        let tools = [make_tool("known")];
+        for text in ["Count them with [len(items)] in Python.", "[len(items)]"] {
+            let result = parse_tool_calls(text, Some(&tools));
+            assert!(!result.failed("stop"), "{text}: {result:?}");
+            assert!(result.tool_calls.is_empty());
+            assert!(result.errors.is_empty(), "{text}: {result:?}");
+            assert_eq!(result.content, text);
+        }
+        // Without declared tools nothing is a failure, and the text around a
+        // malformed region stays content.
+        let result = parse_tool_calls(r#"visible <tool_call>{"name":1}</tool_call>"#, None);
+        assert!(!result.failed("stop"));
+        assert!(result.content.contains("visible"));
+    }
+
+    #[test]
+    fn rejected_calls_only_fail_complete_generations_without_a_usable_call() {
+        let tools = [make_tool("known")];
+        let invalid = r#"<tool_call>{"name":1}</tool_call>"#;
+        let valid = r#"<tool_call>{"name":"known","arguments":{}}</tool_call>"#;
+        for body in [
+            invalid,
+            r#"<tool_call>{"name":"known","arguments":[1]}</tool_call>"#,
+            r#"<tool_call>{"name":"known","arguments":{}"#,
+            "<tool_call>not JSON</tool_call>",
+        ] {
+            let result = parse_tool_calls(&format!("visible {body}"), Some(&tools));
+            assert!(result.failed("stop"), "{body}: {result:?}");
+            assert!(!result.failed("length"));
+            assert_eq!(result.content.trim(), "visible");
+        }
+        let mixed = parse_tool_calls(&format!("{invalid}{valid}"), Some(&tools));
+        assert_eq!(mixed.errors.len(), 1);
+        assert_eq!(mixed.tool_calls.len(), 1);
+        assert!(!mixed.failed("stop"));
+
+        let unknown = r#"<tool_call>{"name":"other","arguments":{}}</tool_call>"#;
+        let result = parse_tool_calls(unknown, Some(&tools));
+        assert_eq!(result.errors, ["unknown tool other"]);
+        assert!(result.failed("stop"));
+        assert!(!parse_tool_calls(invalid, None).failed("stop"));
+        assert!(!parse_tool_calls(invalid, Some(&[])).failed("stop"));
     }
 
     #[test]
@@ -1153,6 +1180,16 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_inkling_text_segments_keep_the_published_empty_join() {
+        let raw = concat!(
+            "<|message_model|><|content_text|>First <|end_message|>",
+            "<|message_model|><|content_text|>second.<|end_message|>"
+        );
+        assert_eq!(clean_structural_tokens(raw), "First second.");
+        assert_eq!(thinking_marker_pair(raw), None);
+    }
+
+    #[test]
     fn clean_structural_tokens_primed_qwen_close_only() {
         // The full non-streaming content path: a primed `<think>` close-only
         // output yields the clean answer, not the leaked reasoning + marker.
@@ -1422,6 +1459,44 @@ mod tests {
         let tools = vec![make_tool("get_weather")];
         let result = parse_tool_calls(&output, Some(&tools));
         assert!(!result.has_tool_calls());
+    }
+
+    #[test]
+    fn parse_minimax_m3_slashed_keys_keep_undeclared_and_malformed_handling() {
+        // Slashed parameter keys do not change how an undeclared invoke name is
+        // reported: the call is dropped and the rejection stays an error.
+        let undeclared = format!(
+            "{M3_NS}<tool_call>{M3_NS}<invoke name=\"unknown_fn\">{M3_NS}<a/b>1{M3_NS}</a/b>{M3_NS}</invoke>{M3_NS}</tool_call>"
+        );
+        let tools = vec![make_tool("get_weather"), make_tool("search")];
+        let result = parse_tool_calls(&undeclared, Some(&tools));
+        assert!(!result.has_tool_calls());
+        assert!(
+            result.errors.iter().any(|e| e.contains("unknown_fn")),
+            "{:?}",
+            result.errors
+        );
+
+        // A `<x/>` tag (no self-closing form) or an unclosed slashed key only
+        // absorbs the rest of its own invoke body: the enclosing `</invoke>` is
+        // still found, so the next invoke parses intact.
+        let malformed = format!(
+            "{M3_NS}<tool_call>\
+             {M3_NS}<invoke name=\"get_weather\">{M3_NS}<x/>{M3_NS}<location>Paris{M3_NS}</location>{M3_NS}</invoke>\
+             {M3_NS}<invoke name=\"search\">{M3_NS}<a/b>open{M3_NS}</invoke>\
+             {M3_NS}<invoke name=\"search\">{M3_NS}<query>rust{M3_NS}</query>{M3_NS}</invoke>\
+             {M3_NS}</tool_call>"
+        );
+        let result = parse_tool_calls(&malformed, Some(&tools));
+        assert_eq!(result.tool_calls.len(), 3, "{:?}", result.errors);
+        let args: Vec<serde_json::Value> = result
+            .tool_calls
+            .iter()
+            .map(|c| serde_json::from_str(&c.arguments).unwrap())
+            .collect();
+        assert_eq!(args[0], serde_json::json!({"x/": {"location": "Paris"}}));
+        assert_eq!(args[1], serde_json::json!({"a/b": "open"}));
+        assert_eq!(args[2], serde_json::json!({"query": "rust"}));
     }
 
     #[test]

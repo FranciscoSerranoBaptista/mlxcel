@@ -13,9 +13,11 @@
 // limitations under the License.
 
 use super::{
-    CHAIN_PARITY_SEQUENTIAL_MAX_T, GatedDeltaCache, RMSNormGated, chain_parity_forfeited_by_shape,
-    compute_g, gated_delta_chunked, gated_delta_ops, gated_delta_ops_with_parity, gated_delta_step,
-    precise_swiglu_gate, restore_dtype, supports_metal_gated_delta_kernel,
+    CHAIN_PARITY_SEQUENTIAL_MAX_T, GatedDeltaCache, GatedDeltaOptions, RMSNormGated,
+    chain_parity_forfeited_by_shape, compute_g, gated_delta_chunked, gated_delta_ops,
+    gated_delta_ops_with_parity, gated_delta_step, gated_delta_update,
+    gated_delta_update_with_lower_bound, gated_delta_update_with_options, precise_swiglu_gate,
+    restore_dtype, scaled_beta, supports_metal_gated_delta_kernel,
 };
 use mlxcel_core::{dtype, generate::ModelStateSnapshot};
 
@@ -28,6 +30,7 @@ fn assert_allclose(actual: &mlxcel_core::MlxArray, expected: &mlxcel_core::MlxAr
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn precise_swiglu_gate_matches_float32_reference_and_restores_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = mlxcel_core::astype(
         &mlxcel_core::from_slice_f32(&[1.5, -0.5, 0.25, -1.0], &[2, 2]),
         dtype::FLOAT16,
@@ -78,6 +81,7 @@ fn rms_norm_gated_forward_restores_hidden_state_dtype_without_gate() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn compute_g_output_is_float32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Scalar inputs [B=1, H=2]
     let a_log = mlxcel_core::from_slice_f32(&[-1.0, -0.5], &[1, 2]);
     let a = mlxcel_core::from_slice_f32(&[0.1, 0.2], &[1, 2]);
@@ -92,6 +96,7 @@ fn compute_g_output_is_float32() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn compute_g_values_are_in_unit_interval() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // g = exp(-exp(a_log) * softplus(a + dt_bias))
     // Since exp(-positive) is in (0, 1], g should be in (0, 1].
     let a_log = mlxcel_core::from_slice_f32(&[-2.0, -1.0, 0.0, 1.0], &[1, 4]);
@@ -126,6 +131,7 @@ fn compute_g_values_are_in_unit_interval() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn gated_delta_step_output_shape_and_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Minimal decode step: B=1, H=1, Dk=64 (must be multiple of 32), Dv=2
     // Note: Metal kernel requires Dk to be a multiple of 32
     let b = 1;
@@ -159,6 +165,7 @@ fn gated_delta_step_output_shape_and_dtype() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn gated_delta_step_with_mask_updates_state_selectively() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // With mask=false for a batch element, the state should remain unchanged.
     let b = 2i32;
     let h = 1i32;
@@ -228,6 +235,7 @@ fn chain_parity_forfeited_by_shape_matches_the_cpp_dispatch_branches() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn gated_delta_ops_single_token_output_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // T=1 decode path: [B=1, T=1, Hk=1, Dk=64]
     let b = 1i32;
     let t = 1i32;
@@ -259,6 +267,7 @@ fn gated_delta_ops_single_token_output_shape() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn gated_delta_ops_multi_token_output_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // T=4 prefill path: test shape contract holds
     let b = 1i32;
     let t = 4i32;
@@ -287,6 +296,7 @@ fn gated_delta_ops_multi_token_output_shape() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn gated_delta_ops_passes_state_through_when_provided() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Verifies that an explicitly-provided initial state is used rather than zeros.
     let b = 1i32;
     let t = 1i32;
@@ -458,6 +468,7 @@ fn sequential_reference(
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn chunked_prefill_matches_sequential_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // B=2, T=10, H=3, Dk=16, Dv=8, chunk C=4 -> N=3 chunks with 2 padded
     // positions in the last chunk (exercises multi-chunk + ragged padding +
     // a non-zero incoming state).
@@ -540,6 +551,7 @@ fn assert_bit_equal(actual: &mlxcel_core::MlxArray, expected: &mlxcel_core::MlxA
 /// block used to take is only close in float32, not identical.
 #[test]
 fn chain_parity_block_matches_single_steps_bit_exactly_on_ops_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if mlxcel_core::gated_delta_kernel_available() {
         // The Metal chain-parity kernel owns this contract there (issue #1165).
         return;
@@ -661,4 +673,155 @@ fn bounded_gate_upcasts_a_bf16_input_before_adding_dt_bias() {
             .collect()
     };
     assert_eq!(bits(&got), bits(&want));
+}
+
+// ---- The OLMo Hybrid options entry point (issue #2377). ----
+
+fn deterministic(shape: &[i32], phase: f32) -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
+    let n: i32 = shape.iter().product();
+    let values: Vec<f32> = (0..n)
+        .map(|i| ((i as f32 + phase) * 0.37).sin() * 0.5)
+        .collect();
+    mlxcel_core::from_slice_f32(&values, shape)
+}
+
+fn deterministic_delta_inputs() -> (
+    mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+) {
+    (
+        deterministic(&[1, 3, 2, 4], 1.0),
+        deterministic(&[1, 3, 2, 4], 2.0),
+        deterministic(&[1, 3, 2, 4], 3.0),
+        deterministic(&[1, 3, 2], 4.0),
+        deterministic(&[1, 3, 2], 5.0),
+        deterministic(&[2], 6.0),
+        deterministic(&[2], 7.0),
+    )
+}
+
+fn assert_bitexact(actual: &mlxcel_core::MlxArray, expected: &mlxcel_core::MlxArray) {
+    let close = mlxcel_core::allclose(actual, expected, 0.0, 0.0);
+    mlxcel_core::eval(&close);
+    assert!(mlxcel_core::item_bool(&close));
+}
+
+/// `beta_scale = 2.0` is exactly twice `beta_scale = 1.0`, and the default
+/// scale skips the multiplication.
+#[test]
+fn scaled_beta_doubles_at_scale_two_and_skips_the_multiply_at_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let b = deterministic(&[2, 3], 0.5);
+
+    let unscaled = scaled_beta(&b, 1.0);
+    let doubled = scaled_beta(&b, 2.0);
+    let expected = mlxcel_core::multiply_scalar(&unscaled, 2.0);
+
+    assert_bitexact(&doubled, &expected);
+    assert_bitexact(&unscaled, &mlxcel_core::sigmoid(&b));
+}
+
+/// `GatedDeltaOptions::default()` is the historical `gated_delta_update`:
+/// output and returned state byte-identical.
+#[test]
+fn default_options_are_byte_identical_to_gated_delta_update() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (q, k, v, a, b, a_log, dt_bias) = deterministic_delta_inputs();
+
+    let (default_out, default_state) =
+        gated_delta_update(&q, &k, &v, &a, &b, &a_log, &dt_bias, None, None);
+    let (options_out, options_state) = gated_delta_update_with_options(
+        &q,
+        &k,
+        &v,
+        &a,
+        &b,
+        &a_log,
+        &dt_bias,
+        None,
+        None,
+        GatedDeltaOptions::default(),
+    );
+
+    assert_bitexact(&default_out, &options_out);
+    assert_bitexact(&default_state, &options_state);
+}
+
+/// The lower-bound entry point is the options entry point with
+/// `(lower_bound, 1.0, false)`.
+#[test]
+fn lower_bound_entry_point_matches_options_with_the_same_bound() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (q, k, v, a, b, a_log, dt_bias) = deterministic_delta_inputs();
+    let bound = Some(-2.5f32);
+
+    let (lower_out, lower_state) = gated_delta_update_with_lower_bound(
+        &q, &k, &v, &a, &b, &a_log, &dt_bias, None, None, bound,
+    );
+    let (options_out, options_state) = gated_delta_update_with_options(
+        &q,
+        &k,
+        &v,
+        &a,
+        &b,
+        &a_log,
+        &dt_bias,
+        None,
+        None,
+        GatedDeltaOptions {
+            lower_bound: bound,
+            ..GatedDeltaOptions::default()
+        },
+    );
+
+    assert_bitexact(&lower_out, &options_out);
+    assert_bitexact(&lower_state, &options_state);
+}
+
+/// A `beta_scale = 2.0` arm reaches the computation and moves the output, so
+/// the OLMo Hybrid `allow_neg_eigval` path is not dead code.
+#[test]
+fn beta_scale_two_changes_the_output() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (q, k, v, a, b, a_log, dt_bias) = deterministic_delta_inputs();
+
+    let (default_out, _) = gated_delta_update_with_options(
+        &q,
+        &k,
+        &v,
+        &a,
+        &b,
+        &a_log,
+        &dt_bias,
+        None,
+        None,
+        GatedDeltaOptions::default(),
+    );
+    let (scaled_out, _) = gated_delta_update_with_options(
+        &q,
+        &k,
+        &v,
+        &a,
+        &b,
+        &a_log,
+        &dt_bias,
+        None,
+        None,
+        GatedDeltaOptions {
+            beta_scale: 2.0,
+            ..GatedDeltaOptions::default()
+        },
+    );
+
+    let close = mlxcel_core::allclose(&default_out, &scaled_out, 0.0, 0.0);
+    mlxcel_core::eval(&close);
+    assert!(
+        !mlxcel_core::item_bool(&close),
+        "beta_scale = 2.0 produced the default output"
+    );
 }

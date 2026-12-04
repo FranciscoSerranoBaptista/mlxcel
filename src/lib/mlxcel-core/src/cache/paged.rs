@@ -208,11 +208,33 @@ impl PagedKvLayout {
 }
 
 /// Per-layer logical-to-physical mapping for paged KV storage.
+///
+/// `block_ids[i]` holds absolute positions `[(block_base + i) * block_size,
+/// (block_base + i + 1) * block_size)`. A full-attention layer keeps
+/// `block_base == 0`. A window-bounded sliding layer (`window: Some`, issue
+/// #3256) drops head blocks once `logical_start` passes them: each one moves
+/// to `retired` (pinned, for the prompt cache) or back to the pool, and
+/// `block_base` advances. Index the table through [`Self::block_at`] and
+/// [`Self::end_block`], never with `abs / block_size` directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagedLayerState {
     pub block_ids: Vec<PagedBlockId>,
     pub len: usize,
     pub logical_start: usize,
+    /// Absolute block index of `block_ids[0]`.
+    pub block_base: usize,
+    /// The sliding window of a window-bounded layer, `None` for full
+    /// attention. Set at allocation; the pool advances `logical_start` before
+    /// every append so the step sees at most `window - 1` earlier keys.
+    pub window: Option<usize>,
+    /// Blocks that left the window and are still pinned by this sequence,
+    /// as `(absolute block index, id)` in ascending block order. Kept for
+    /// prompt-cache donation, or as the rewind reserve when retention is off.
+    pub retired: Vec<(usize, PagedBlockId)>,
+    /// Prefix lengths a later request is expected to reuse (the history
+    /// boundary and the system-prompt root). Retired blocks covering
+    /// `[anchor - window, anchor)` are evicted last (issue #3256).
+    pub anchors: Vec<usize>,
 }
 
 impl PagedLayerState {
@@ -221,7 +243,39 @@ impl PagedLayerState {
             block_ids: Vec::new(),
             len: 0,
             logical_start: 0,
+            block_base: 0,
+            window: None,
+            retired: Vec::new(),
+            anchors: Vec::new(),
         }
+    }
+
+    /// A fresh window-bounded sliding layer (issue #3256).
+    pub fn sliding(window: usize) -> Self {
+        Self {
+            window: Some(window.max(1)),
+            ..Self::new()
+        }
+    }
+
+    /// The block holding absolute block index `abs_block`, `None` when it is
+    /// before `block_base` (retired) or past the table.
+    #[inline]
+    pub fn block_at(&self, abs_block: usize) -> Option<PagedBlockId> {
+        abs_block
+            .checked_sub(self.block_base)
+            .and_then(|i| self.block_ids.get(i).copied())
+    }
+
+    /// Absolute block index one past the last live block.
+    #[inline]
+    pub fn end_block(&self) -> usize {
+        self.block_base + self.block_ids.len()
+    }
+
+    /// Retired blocks this layer still pins.
+    pub fn retired_blocks(&self) -> usize {
+        self.retired.len()
     }
 
     pub fn visible_len(&self) -> usize {
@@ -259,6 +313,17 @@ impl PagedLayerState {
     }
 }
 
+#[path = "paged_window.rs"]
+pub(super) mod window;
+pub use window::REWIND_RESERVE_BLOCKS;
+
+#[path = "paged_batch_write.rs"]
+mod batch_write;
+
+#[path = "paged_fp8.rs"]
+pub(super) mod paged_fp8;
+pub use paged_fp8::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
+
 impl Default for PagedLayerState {
     fn default() -> Self {
         Self::new()
@@ -292,6 +357,14 @@ impl PagedSequenceState {
         self.layers
             .iter()
             .map(PagedLayerState::reserved_blocks)
+            .sum()
+    }
+
+    /// Retired sliding blocks every layer still pins (issue #3256).
+    pub fn retired_blocks(&self) -> usize {
+        self.layers
+            .iter()
+            .map(PagedLayerState::retired_blocks)
             .sum()
     }
 
@@ -508,7 +581,38 @@ pub struct PagedBlockPool {
     /// context the production dispatch would choose it for. Raising this to the
     /// working set the server was configured for is what makes the fused path
     /// reachable in production. See [`Self::set_slab_blocks`].
-    slab_blocks: usize,
+    ///
+    /// Since issue #3664 this is per layer: a sliding-window layer only ever
+    /// holds its window, so its slab is sized for that instead of for the
+    /// full context. [`Self::set_slab_blocks`] sets every layer to one value;
+    /// [`Self::set_layer_slab_blocks`] sets them individually.
+    layer_slab_blocks: Vec<usize>,
+    /// Whether the slab sizes came from a startup memory plan
+    /// ([`Self::set_layer_slab_blocks`]). A planned layer that still has to
+    /// append a second slab is a planning miss and is logged once per layer.
+    planned_slabs: bool,
+    /// Per-layer "planning miss already logged" latch for `planned_slabs`.
+    slab_miss_logged: Vec<bool>,
+    /// Whether blocks leaving a sliding window stay pinned on their sequence
+    /// (in `PagedLayerState::retired`) for prompt-cache donation (#3256).
+    /// Off: only the rewind reserve is kept and older ones are released.
+    retain_retired: bool,
+    /// Most retired blocks one sliding layer keeps while retention is on;
+    /// past it the oldest unanchored ones go back to the pool.
+    retired_cap_blocks: usize,
+    /// Opt-in full-size SWA retention (`--swa-full`, issue #3257): when true,
+    /// sliding layers advance `logical_start` as usual so attention numerics
+    /// stay windowed, but never move head blocks to `retired` or release them
+    /// while the sequence is live.
+    swa_full: bool,
+    /// Storage dtype of the main K/V slabs (issue #3666). Set before the
+    /// first write through [`Self::set_kv_dtype`].
+    pub(super) kv_dtype: paged_fp8::PagedKvDtype,
+    /// Per-layer dequantization scales of an FP8 pool (1.0 by default).
+    pub(super) kv_scales: Vec<paged_fp8::PagedKvScale>,
+    /// Per-layer dtype of the first float write, which the FP8 gather path
+    /// decodes back to. `None` until a float write reaches the layer.
+    pub(super) kv_compute_dtype: Vec<Option<i32>>,
 }
 
 /// Default number of physical block rows per pool slab tensor. Growth appends
@@ -655,14 +759,69 @@ impl PagedBlockPool {
             grow_events: 0,
             block_epoch: 0,
             decode_v2_cache: crate::paged_v2::PagedDecodeV2Cache::new(),
-            slab_blocks: POOL_SLAB_BLOCKS,
+            layer_slab_blocks: vec![POOL_SLAB_BLOCKS; num_layers],
+            planned_slabs: false,
+            slab_miss_logged: vec![false; num_layers],
+            retain_retired: false,
+            retired_cap_blocks: usize::MAX,
+            swa_full: false,
+            kv_dtype: paged_fp8::PagedKvDtype::Native,
+            kv_scales: vec![paged_fp8::PagedKvScale::default(); num_layers],
+            kv_compute_dtype: vec![None; num_layers],
         }
     }
 
-    /// Physical block rows per pool slab tensor.
+    /// Physical block rows per pool slab tensor of the largest layer (the
+    /// uniform value when every layer shares one, which is the case unless
+    /// [`Self::set_layer_slab_blocks`] gave them different sizes).
     #[must_use]
     pub fn slab_blocks(&self) -> usize {
-        self.slab_blocks
+        self.layer_slab_blocks
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(POOL_SLAB_BLOCKS)
+    }
+
+    /// Physical block rows per pool slab tensor of `layer_idx` (issue #3664).
+    #[must_use]
+    pub fn layer_slab_blocks(&self, layer_idx: usize) -> usize {
+        self.layer_slab_blocks
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(POOL_SLAB_BLOCKS)
+            .max(1)
+    }
+
+    /// Set each layer's slab size, in physical block rows (issue #3664).
+    ///
+    /// `per_layer` must carry one positive entry per layer. The same
+    /// before-first-write rule as [`Self::set_slab_blocks`] applies. Marks the
+    /// sizes as planned: a layer that later has to append a second slab logs
+    /// one planning-miss warning, because the fused decode path then declines
+    /// that layer.
+    pub fn set_layer_slab_blocks(&mut self, per_layer: &[usize]) -> Result<(), String> {
+        if per_layer.len() != self.layout.num_layers {
+            return Err(format!(
+                "PagedBlockPool::set_layer_slab_blocks: got {} entries for {} layers",
+                per_layer.len(),
+                self.layout.num_layers
+            ));
+        }
+        if per_layer.contains(&0) {
+            return Err(
+                "PagedBlockPool::set_layer_slab_blocks: every entry must be > 0".to_string(),
+            );
+        }
+        if self.pool_meta.iter().any(Option::is_some) {
+            return Err(
+                "PagedBlockPool::set_layer_slab_blocks: pool storage is already allocated"
+                    .to_string(),
+            );
+        }
+        self.layer_slab_blocks = per_layer.to_vec();
+        self.planned_slabs = true;
+        Ok(())
     }
 
     /// Set the slab size, in physical block rows (issue #899).
@@ -697,7 +856,8 @@ impl PagedBlockPool {
                 "PagedBlockPool::set_slab_blocks: pool storage is already allocated".to_string(),
             );
         }
-        self.slab_blocks = slab_blocks;
+        self.layer_slab_blocks = vec![slab_blocks; self.layout.num_layers];
+        self.planned_slabs = false;
         Ok(())
     }
 
@@ -748,8 +908,8 @@ impl PagedBlockPool {
 
     /// Map a physical row index to its slab and the row within that slab.
     #[inline]
-    fn slab_coords(&self, row: usize) -> (usize, i32) {
-        let per_slab = self.slab_blocks.max(1);
+    fn slab_coords(&self, layer_idx: usize, row: usize) -> (usize, i32) {
+        let per_slab = self.layer_slab_blocks(layer_idx);
         (row / per_slab, (row % per_slab) as i32)
     }
 
@@ -892,11 +1052,10 @@ impl PagedBlockPool {
         }
         let block_size = self.layout.block_size.max(1);
         let required = (layer.len + token_count).div_ceil(block_size);
-        let fresh = required.saturating_sub(layer.block_ids.len());
+        let fresh = required.saturating_sub(layer.end_block());
         let cow = layer
-            .block_ids
-            .get(layer.len / block_size)
-            .is_some_and(|&tail| self.refcount(tail) > 1);
+            .block_at(layer.len / block_size)
+            .is_some_and(|tail| self.refcount(tail) > 1);
         fresh + usize::from(cow)
     }
 
@@ -935,7 +1094,7 @@ impl PagedBlockPool {
         // write indexed past the table.
         let new_len = layer.len + token_count;
         let required_blocks = new_len.div_ceil(self.layout.block_size);
-        while layer.block_ids.len() < required_blocks {
+        while layer.end_block() < required_blocks {
             layer.block_ids.push(self.acquire_block(layer_idx)?);
         }
         layer.len = new_len;
@@ -957,6 +1116,9 @@ impl PagedBlockPool {
         })?;
         if token_count == 0 || layer.len == 0 {
             return Ok(0);
+        }
+        if layer.window.is_some() {
+            return self.trim_window_tokens(layer, token_count);
         }
 
         let min_len = layer.logical_start.min(layer.len);
@@ -983,7 +1145,7 @@ impl PagedBlockPool {
         // a block-base offset and is deferred until a sliding-window paged
         // path exists.
         let required_blocks = layer.len.div_ceil(self.layout.block_size);
-        while layer.block_ids.len() > required_blocks {
+        while layer.end_block() > required_blocks {
             if let Some(block_id) = layer.block_ids.pop() {
                 self.release_block(block_id)?;
             }
@@ -1008,8 +1170,12 @@ impl PagedBlockPool {
             while let Some(block_id) = layer.block_ids.pop() {
                 self.release_block(block_id)?;
             }
+            for (_, block_id) in layer.retired.drain(..) {
+                self.release_block(block_id)?;
+            }
             layer.len = 0;
             layer.logical_start = 0;
+            layer.block_base = 0;
         }
         // A sequence leaving the batch (finish, eviction, preemption) is one of
         // the invalidation events issue #899 names for the decode plan cache.
@@ -1039,10 +1205,10 @@ impl PagedBlockPool {
             // Absolute-position indexing: the block table must cover the full
             // absolute length, not just the visible window (issue #196).
             let required_blocks = layer.len.div_ceil(self.layout.block_size);
-            if layer.block_ids.len() < required_blocks {
+            if layer.end_block() < required_blocks {
                 return Err(format!(
                     "PagedBlockPool: restored layer {layer_idx} has {} blocks for length {}, requires at least {}",
-                    layer.block_ids.len(),
+                    layer.end_block(),
                     layer.len,
                     required_blocks
                 ));
@@ -1376,6 +1542,11 @@ impl PagedBlockPool {
         if !self.blocks.contains_key(&block_id) {
             return Err(format!("PagedBlockPool: unknown block {block_id}"));
         }
+        // An FP8 pool stores E4M3 bytes: a float block is encoded here, bytes
+        // (a copy-on-write fork, a transferred block) pass through (#3666).
+        let (k_enc, v_enc) = self.encode_kv_pair(layer_idx, k_block, v_block)?;
+        let k_block: &MlxArray = k_enc.as_deref().unwrap_or(k_block);
+        let v_block: &MlxArray = v_enc.as_deref().unwrap_or(v_block);
 
         // Normalize both inputs to a `[1, n_slots, n_kv_heads, head_dim]` slot
         // update matching layout A, and extract (n_slots, n_kv_heads, head_dim).
@@ -1417,7 +1588,7 @@ impl PagedBlockPool {
                 }
             }
             None => {
-                let initial = self.slab_blocks;
+                let initial = self.layer_slab_blocks(layer_idx);
                 self.create_layer_pool(layer_idx, initial, n_kv_heads, head_dim, k_dtype);
             }
         }
@@ -1429,7 +1600,7 @@ impl PagedBlockPool {
 
         // Resolve (and grow for) the physical row for this block.
         let row = self.assign_row(block_id, layer_idx)?;
-        let (slab_i, row_in_slab) = self.slab_coords(row);
+        let (slab_i, row_in_slab) = self.slab_coords(layer_idx, row);
 
         // Reassign the row's slab with the slot update so MLX donates the
         // buffer (in-place append, O(block)). The null placeholder makes the
@@ -1454,6 +1625,13 @@ impl PagedBlockPool {
         // and it already owned its row before this call (a fresh or recycled
         // row keeps the copying path, so a row a finished request may still be
         // reading is never rewritten in place).
+        // The slice offsets below are host values the write takes by value:
+        // a decode-graph step that reaches this path must not match a graph
+        // captured for other offsets (issue #3668).
+        crate::step_graph::note(0x77b1);
+        crate::step_graph::note(layer_idx as u64);
+        crate::step_graph::note(row as u64);
+        crate::step_graph::note(slot_start as u64);
         let old_k = std::mem::replace(&mut self.pool_k[layer_idx][slab_i], UniquePtr::null());
         let old_v = std::mem::replace(&mut self.pool_v[layer_idx][slab_i], UniquePtr::null());
         if row_already_owned
@@ -1482,7 +1660,7 @@ impl PagedBlockPool {
         dtype: i32,
     ) {
         debug_assert!(self.pool_meta[layer_idx].is_none());
-        let per_slab = self.slab_blocks.max(1);
+        let per_slab = self.layer_slab_blocks(layer_idx);
         let slabs = min_capacity_blocks.div_ceil(per_slab).max(1);
         let block_size = self.layout.block_size as i32;
         let shape = [per_slab as i32, block_size, n_kv_heads, head_dim];
@@ -1579,8 +1757,21 @@ impl PagedBlockPool {
         if n_new <= 0 {
             return Ok(());
         }
+        // Encode the whole span once for an FP8 pool (issue #3666), so the
+        // per-block writes below move bytes and never re-encode.
+        let (k_enc, v_enc) = self.encode_kv_pair(layer_idx, k_prefill, v_prefill)?;
+        let k_prefill: &MlxArray = k_enc.as_deref().unwrap_or(k_prefill);
+        let v_prefill: &MlxArray = v_enc.as_deref().unwrap_or(v_prefill);
+        let k_dtype = ffi::array_dtype(k_prefill);
 
         let block_size = self.layout.block_size as i32;
+        // A window-bounded sliding layer drops the keys this append can no
+        // longer attend before writing (issue #3256).
+        if let Some(layer) = state.layers.get_mut(layer_idx)
+            && layer.window.is_some()
+        {
+            self.settle_window_before_append(layer)?;
+        }
         // Absolute tail before the append — the first new token lands here.
         let first_abs = {
             let layer = state.layer(layer_idx).ok_or_else(|| {
@@ -1631,10 +1822,16 @@ impl PagedBlockPool {
             // Copy-on-write the target block if a sibling sequence still shares
             // it (only ever the partial prefix tail; fresh append blocks have
             // refcount 1 and skip this).
-            let block_id = state.layers[layer_idx].block_ids[block_index];
+            let layer = &mut state.layers[layer_idx];
+            let slot = block_index.checked_sub(layer.block_base).ok_or_else(|| {
+                format!(
+                    "PagedBlockPool::write_prefill: block {block_index} on layer {layer_idx} is before the live table"
+                )
+            })?;
+            let block_id = layer.block_ids[slot];
             let target_id = if self.refcount(block_id) > 1 {
                 let fresh = self.copy_on_write_block(layer_idx, block_id)?;
-                state.layers[layer_idx].block_ids[block_index] = fresh;
+                state.layers[layer_idx].block_ids[slot] = fresh;
                 fresh
             } else {
                 block_id
@@ -1672,7 +1869,9 @@ impl PagedBlockPool {
     ) -> Result<(), String> {
         let mut unassigned = 0usize;
         for block_index in first_block..=last_block {
-            let block_id = state.layers[layer_idx].block_ids[block_index];
+            let Some(block_id) = state.layers[layer_idx].block_at(block_index) else {
+                continue;
+            };
             if !self.block_rows[layer_idx].contains_key(&block_id) {
                 unassigned += 1;
             }
@@ -1719,7 +1918,7 @@ impl PagedBlockPool {
                     "PagedBlockPool::copy_on_write_block: shared block {src_block_id} on layer {layer_idx} has no pool row (was it written?)"
                 )
             })?;
-        let (slab_i, row_in_slab) = self.slab_coords(src_row);
+        let (slab_i, row_in_slab) = self.slab_coords(layer_idx, src_row);
         let block_size = self.layout.block_size as i32;
 
         // Slice the source row's [block_size, H, D] slab out of K and V (the
@@ -1769,7 +1968,7 @@ impl PagedBlockPool {
                 "PagedBlockPool::read_block_contents: block {block_id} on layer {layer_idx} has no pool row (never written)"
             )
         })?;
-        let (slab_i, row_in_slab) = self.slab_coords(src_row);
+        let (slab_i, row_in_slab) = self.slab_coords(layer_idx, src_row);
         let block_size = self.layout.block_size as i32;
 
         // Slice the source row's [block_size, H, D] slab out of K and V (the bare
@@ -1858,11 +2057,17 @@ impl PagedBlockPool {
 
         let block_size = self.layout.block_size as i32;
         let n_blocks = rows.len() as i32;
-        let logical_start = layer.logical_start as i32;
-        let len = layer.len as i32;
-        if len > n_blocks * block_size {
+        // Positions relative to the first live block (`block_base`): a
+        // window-bounded layer no longer holds the blocks before it.
+        let base = (layer.block_base * self.layout.block_size) as i32;
+        let logical_start = layer.logical_start as i32 - base;
+        let len = layer.len as i32 - base;
+        if logical_start < 0 || len > n_blocks * block_size {
             return Err(format!(
-                "PagedBlockPool::gather_visible: layer {layer_idx} len {len} exceeds {n_blocks} blocks * block_size {block_size}"
+                "PagedBlockPool::gather_visible: layer {layer_idx} window [{}, {}) is outside its live blocks [{base}, {})",
+                layer.logical_start,
+                layer.len,
+                base + n_blocks * block_size
             ));
         }
 
@@ -1873,7 +2078,7 @@ impl PagedBlockPool {
         // monotonically, so a sequence spans about one run per slab; the
         // concat output copy is the same magnitude as the gather copy this
         // path always materialized.
-        let per_slab = self.slab_blocks.max(1);
+        let per_slab = self.layer_slab_blocks(layer_idx);
         let gather_rows = |slabs: &[UniquePtr<MlxArray>]| -> UniquePtr<MlxArray> {
             let mut parts: Vec<UniquePtr<MlxArray>> = Vec::new();
             let mut i = 0usize;
@@ -1885,7 +2090,7 @@ impl PagedBlockPool {
                     local.push((rows[j] % per_slab) as i32);
                     j += 1;
                 }
-                let idx = ffi::from_slice_i32(&local, &[local.len() as i32]);
+                let idx = crate::step_inputs::stage_i32_tail(&local, &[local.len() as i32]);
                 parts.push(ffi::take(&slabs[slab_i], &idx, 0));
                 i = j;
             }
@@ -1921,10 +2126,12 @@ impl PagedBlockPool {
             ffi::transpose_axes(&batched, &[0, 2, 1, 3])
         };
 
-        Ok(Some((
-            gather(&self.pool_k[layer_idx]),
-            gather(&self.pool_v[layer_idx]),
-        )))
+        let k = gather(&self.pool_k[layer_idx]);
+        let v = gather(&self.pool_v[layer_idx]);
+        // An FP8 pool hands SDPA the dequantized window (issue #3666).
+        let k = self.decode_kv(layer_idx, &k, false).unwrap_or(k);
+        let v = self.decode_kv(layer_idx, &v, true).unwrap_or(v);
+        Ok(Some((k, v)))
     }
 
     /// The layer's K and V pool tensors when it occupies exactly one slab.
@@ -2023,10 +2230,12 @@ impl PagedBlockPool {
         };
         let q_in: &MlxArray = q_f32.as_deref().unwrap_or(q);
 
+        let (scale, v_scale) = self.fused_scales(layer_idx, scale);
         let Some(out_f32) = crate::paged_v2::run_decode_v2(q_in, pool_k, pool_v, &view, scale)?
         else {
             return Ok(None);
         };
+        let out_f32 = paged_fp8::apply_v_scale(out_f32, v_scale);
         let out = if q_dtype == crate::dtype::FLOAT32 {
             out_f32
         } else {
@@ -2076,10 +2285,29 @@ impl PagedBlockPool {
         ),
         String,
     > {
-        use crate::paged_v2::{
-            PagedDecodeOutcome, PagedV2Dispatch, active_required_visible_tokens,
-            select_paged_v2_dispatch,
-        };
+        let floor = crate::paged_v2::active_required_visible_tokens(states.len());
+        self.paged_decode_batched_with_floor(q, states, layer_idx, scale, floor)
+    }
+
+    /// [`Self::paged_decode_batched`] with the caller's visible-token floor in
+    /// place of the batch-size policy. A scheduler-owned single row passes 0:
+    /// its keys live only in the pool, so the alternative to the fused read is
+    /// a gather that copies the whole visible range every step (issue #3256).
+    pub fn paged_decode_batched_with_floor(
+        &mut self,
+        q: &MlxArray,
+        states: &[&PagedSequenceState],
+        layer_idx: usize,
+        scale: f32,
+        floor: usize,
+    ) -> Result<
+        (
+            Option<UniquePtr<MlxArray>>,
+            crate::paged_v2::PagedDecodeOutcome,
+        ),
+        String,
+    > {
+        use crate::paged_v2::{PagedDecodeOutcome, PagedV2Dispatch, select_paged_v2_dispatch};
 
         // Both fused paths end in the paged-attention kernels, which have
         // Metal, CUDA and HIP ports. On a backend without them the launch
@@ -2107,7 +2335,7 @@ impl PagedBlockPool {
                 PagedDecodeOutcome::MultiSlab {
                     k_slabs: self.pool_k.get(layer_idx).map_or(0, Vec::len),
                     v_slabs: self.pool_v.get(layer_idx).map_or(0, Vec::len),
-                    slab_blocks: self.slab_blocks(),
+                    slab_blocks: self.layer_slab_blocks(layer_idx),
                 },
             ));
         }
@@ -2168,7 +2396,6 @@ impl PagedBlockPool {
                 if !view.any_visible() {
                     Err(PagedDecodeOutcome::NoVisibleTokens)
                 } else {
-                    let floor = active_required_visible_tokens(batch);
                     let policy = select_paged_v2_dispatch(visible_tokens, floor);
                     match crate::layers::resolve_paged_v2_dispatch(|| policy) {
                         PagedV2Dispatch::V2 => Ok((visible_tokens, view.page_counts())),
@@ -2194,13 +2421,30 @@ impl PagedBlockPool {
         let outcome: PagedDecodeOutcome;
         match decision {
             Ok((visible_tokens, page_counts)) => {
-                cache.ensure_plan(&geometry, &page_counts, || {
-                    crate::paged_v2::PagedDecodePlan::heuristic(geometry, &page_counts, target)
+                // A decode-graph step (issue #3668) plans for its page tier,
+                // so the launch has the same chunk arrays, grid and output
+                // shapes on every step of the tier.
+                let uniform = crate::step_graph::structure_active().then(|| {
+                    let max_pages = page_counts.iter().copied().max().unwrap_or(0);
+                    crate::paged_v2::PagedDecodePlan::uniform(
+                        geometry,
+                        page_counts.len(),
+                        crate::paged_v2::tier_pages(max_pages),
+                        target,
+                    )
                 });
+                if uniform.is_none() {
+                    cache.ensure_plan(&geometry, &page_counts, || {
+                        crate::paged_v2::PagedDecodePlan::heuristic(geometry, &page_counts, target)
+                    });
+                }
                 // Both accessors are shared borrows of the same cache, so they
                 // coexist; the two mutations above have already finished.
                 let view = cache.view(layer_idx).expect("populated above");
-                let plan = cache.plan().expect("populated above");
+                let plan = match &uniform {
+                    Some(plan) => plan,
+                    None => cache.plan().expect("populated above"),
+                };
                 match plan.validate() {
                     Ok(()) => {
                         let (pool_k, pool_v) =
@@ -2210,7 +2454,17 @@ impl PagedBlockPool {
                         // below through a *named* outcome rather than silently,
                         // so a benchmark arm can never measure flat while
                         // claiming cascade.
-                        match cascade_candidate(view, geometry) {
+                        // The cascade kernels have no fp8 port: an FP8 pool
+                        // always takes the flat launch (issue #3666).
+                        // A decode-graph step keeps one launch shape, so it
+                        // takes the flat launch too.
+                        let cascade = if self.is_fp8() || uniform.is_some() {
+                            None
+                        } else {
+                            cascade_candidate(view, geometry)
+                        };
+                        let (scale, v_scale) = self.fused_scales(layer_idx, scale);
+                        match cascade {
                             Some(cascade) => {
                                 match launch_cascade(
                                     q, pool_k, pool_v, &cascade, geometry, scale, target,
@@ -2229,19 +2483,24 @@ impl PagedBlockPool {
                                     Err(reason) => {
                                         outcome = PagedDecodeOutcome::CascadeFailed(reason);
                                         launched = launch_v2(q, pool_k, pool_v, view, plan, scale)
-                                            .map(Some);
+                                            .map(|out| {
+                                                Some(paged_fp8::apply_v_scale(out, v_scale))
+                                            });
                                     }
                                 }
                             }
                             None => {
+                                if self.is_fp8() {
+                                    paged_fp8::log_fp8_fused_once(layer_idx, batch);
+                                }
                                 outcome = PagedDecodeOutcome::Fused {
                                     batch,
                                     visible_tokens,
                                     chunks: plan.num_chunks,
                                     merged: plan.needs_merge,
                                 };
-                                launched =
-                                    launch_v2(q, pool_k, pool_v, view, plan, scale).map(Some);
+                                launched = launch_v2(q, pool_k, pool_v, view, plan, scale)
+                                    .map(|out| Some(paged_fp8::apply_v_scale(out, v_scale)));
                             }
                         }
                     }
@@ -2292,6 +2551,12 @@ impl PagedBlockPool {
             && let Some(out) = self.paged_decode_fused_v2(q, states, layer_idx, scale)?
         {
             return Ok(Some(out));
+        }
+
+        // The v1 kernel has no fp8 port: an FP8 pool takes the gather path,
+        // which dequantizes (issue #3666).
+        if self.is_fp8() {
+            return Ok(None);
         }
 
         // The fused kernel reads one contiguous pool buffer per side. With
@@ -2351,10 +2616,13 @@ impl PagedBlockPool {
             // sequence whose `len` outruns its retained blocks would read past
             // the block table.
             let n_blocks = layer.block_ids.len() as i32;
-            if layer.len as i32 > n_blocks * block_size {
+            let base = (layer.block_base * self.layout.block_size) as i32;
+            if layer.len as i32 - base > n_blocks * block_size
+                || (layer.logical_start as i32) < base
+            {
                 return Err(format!(
-                    "PagedBlockPool::paged_decode_fused: layer {layer_idx} len {} exceeds {n_blocks} blocks * block_size {block_size}",
-                    layer.len
+                    "PagedBlockPool::paged_decode_fused: layer {layer_idx} window [{}, {}) is outside its live blocks",
+                    layer.logical_start, layer.len
                 ));
             }
             for block_id in &layer.block_ids {
@@ -2366,7 +2634,7 @@ impl PagedBlockPool {
                 rows.push(row as i32);
             }
             row_offsets.push(rows.len() as i32);
-            logical_starts.push(layer.logical_start as i32);
+            logical_starts.push(layer.logical_start as i32 - base);
             visible_lens.push(layer.visible_len() as i32);
         }
 
@@ -2375,10 +2643,12 @@ impl PagedBlockPool {
         }
 
         let n_states = states.len() as i32;
-        let rows_arr = ffi::from_slice_i32(&rows, &[rows.len() as i32]);
-        let off_arr = ffi::from_slice_i32(&row_offsets, &[n_states + 1]);
-        let ls_arr = ffi::from_slice_i32(&logical_starts, &[n_states]);
-        let vl_arr = ffi::from_slice_i32(&visible_lens, &[n_states]);
+        // Views of the persistent step-input buffer inside a CUDA decode step
+        // (issue #3667), host-built arrays everywhere else.
+        let rows_arr = crate::step_inputs::stage_i32_tail(&rows, &[rows.len() as i32]);
+        let off_arr = crate::step_inputs::stage_i32(&row_offsets, &[n_states + 1]);
+        let ls_arr = crate::step_inputs::stage_i32(&logical_starts, &[n_states]);
+        let vl_arr = crate::step_inputs::stage_i32(&visible_lens, &[n_states]);
 
         // The kernel reads Q and writes its output in f32 deterministically (it
         // never re-specialises by dtype). Cast Q in and the result back to Q's
@@ -2505,10 +2775,25 @@ impl PagedBlockPool {
         if min_capacity <= meta.capacity_blocks {
             return Ok(());
         }
-        let per_slab = self.slab_blocks.max(1);
+        let per_slab = self.layer_slab_blocks(layer_idx);
         let target_slabs = min_capacity.div_ceil(per_slab);
         let block_size = self.layout.block_size as i32;
         let shape = [per_slab as i32, block_size, meta.n_kv_heads, meta.head_dim];
+        if self.planned_slabs && !self.slab_miss_logged[layer_idx] {
+            // The startup plan sized this layer's slab for the configured
+            // batch and context (issue #3664); outgrowing it means the plan
+            // under-counted something (an over-long sequence, retained prompt
+            // cache blocks). Serving continues on the appended slab, but the
+            // fused decode path declines this layer from now on.
+            self.slab_miss_logged[layer_idx] = true;
+            tracing::warn!(
+                layer_idx,
+                planned_blocks = per_slab,
+                needed_blocks = min_capacity,
+                "paged KV planning miss: layer outgrew its planned slab and appends a \
+                 second one (fused decode declines this layer from now on)"
+            );
+        }
         while self.pool_k[layer_idx].len() < target_slabs {
             self.pool_k[layer_idx].push(ffi::zeros(&shape, meta.dtype));
             self.pool_v[layer_idx].push(ffi::zeros(&shape, meta.dtype));

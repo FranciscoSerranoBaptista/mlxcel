@@ -161,6 +161,7 @@ fn worker_survives_a_panicking_request_and_keeps_serving() {
 
 #[test]
 fn request_timeout_returns_timeout_error() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     struct SlowModel;
     impl EmbeddingModel for SlowModel {
         fn embed(&self, batch: &EmbeddingBatch) -> anyhow::Result<EmbeddingOutput> {
@@ -199,6 +200,7 @@ fn request_timeout_returns_timeout_error() {
 
 #[test]
 fn queue_full_returns_queuefull_error() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     struct BlockingModel {
         gate: std::cell::Cell<Option<mpsc::Receiver<()>>>,
         started: mpsc::Sender<()>,
@@ -300,6 +302,25 @@ impl CapturedLog {
 
 #[test]
 fn worker_logs_memory_snapshot_per_command() {
+    // Other embedding tests reach the same debug callsite with no subscriber.
+    // Verify the emitted events with a fresh process-wide tracing interest cache.
+    const CHILD: &str = "MLXCEL_EMBEDDING_SNAPSHOT_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let test_name = std::thread::current();
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test_name.name().expect("libtest thread name")])
+            .env(CHILD, "1")
+            .output()
+            .expect("run isolated snapshot test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "snapshot test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let log = CapturedLog::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(log.clone())

@@ -47,11 +47,12 @@ use mlxcel_core::layers::{KVCache, LayerNorm, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use crate::models::Qwen2Model;
+use crate::vision::LlmJpTextModel;
 use crate::vision::encoders::VisionEncoder;
 use crate::vision::encoders::internvl::InternVitVisionModel;
 use crate::vision::merge::{self, InputEmbeddings};
 use crate::vision::processors::internvl::InternVLProcessor;
+use mlxcel_core::utils::GeluActivation;
 
 /// The `mlp1` vision-to-language connector.
 ///
@@ -60,6 +61,7 @@ use crate::vision::processors::internvl::InternVLProcessor;
 /// MLP projects into the language hidden size:
 /// `LayerNorm -> Linear -> GELU -> Linear`.
 pub struct InternVLConnector {
+    activation: GeluActivation,
     layer_norm: LayerNorm,
     linear_1: UnifiedLinear,
     linear_2: UnifiedLinear,
@@ -92,11 +94,17 @@ impl InternVLConnector {
             UnifiedLinear::from_weights(weights, &format!("{prefix}.3"), group_size, bits)?;
 
         Ok(Self {
+            activation: GeluActivation::Erf,
             layer_norm,
             linear_1,
             linear_2,
             downsample_ratio,
         })
+    }
+
+    pub(crate) fn with_activation(mut self, activation: GeluActivation) -> Self {
+        self.activation = activation;
+        self
     }
 
     /// `vision_features`: `[B, N, C]` (CLS already stripped) ->
@@ -105,7 +113,7 @@ impl InternVLConnector {
         let x = pixel_shuffle(vision_features, self.downsample_ratio);
         let x = self.layer_norm.forward(&x);
         let x = self.linear_1.forward(&x);
-        let x = mlxcel_core::gelu(&x);
+        let x = self.activation.apply(&x);
         self.linear_2.forward(&x)
     }
 }
@@ -141,7 +149,7 @@ fn pixel_shuffle(x: &MlxArray, shuffle_ratio: f32) -> UniquePtr<MlxArray> {
 
 /// Top-level InternVL (`internvl_chat`) VLM runtime.
 pub struct InternVLChatVLM {
-    pub text_model: Qwen2Model,
+    pub text_model: LlmJpTextModel,
     pub vision_model: InternVitVisionModel,
     pub connector: InternVLConnector,
     pub processor: InternVLProcessor,
@@ -335,6 +343,7 @@ mod tests {
 
     #[test]
     fn pixel_shuffle_collapses_spatial_into_channels() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // InternVL3-1b: 1024 patches (32x32 grid) of dim 1024, r=0.5.
         // Expected: 256 tokens of dim 4096 (= 1024 / 0.5^2).
         let n = 1024i32;
@@ -354,6 +363,7 @@ mod tests {
 
     #[test]
     fn pixel_shuffle_preserves_first_row_values() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // The first 4096 output values must be a permutation of input values,
         // and the very first element maps from input index 0 (top-left patch,
         // channel 0) since both reshapes keep [0,0,..] at the origin.

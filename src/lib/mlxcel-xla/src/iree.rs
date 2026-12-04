@@ -403,6 +403,8 @@ unsafe extern "C" {
     #[cfg(feature = "test-support")]
     fn xla_test_set_slot_store_failure(c: *mut XlaCtx, fail: c_int);
     #[cfg(feature = "test-support")]
+    fn xla_test_set_decode_failure(c: *mut XlaCtx, rc: c_int);
+    #[cfg(feature = "test-support")]
     fn xla_test_slot_valid(c: *const XlaCtx, slot: c_int) -> c_int;
     /// Test support (issue #2961): resident-weight upload call and byte
     /// counters, so a device test can prove every weight uploads once and a
@@ -3069,6 +3071,17 @@ fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
         [channels, kernel, 1] if name.ends_with("mixer.conv1d.weight") && *kernel > 1 => {
             vec![*channels, 1, *kernel]
         }
+        // RWKV7's time-mix shift vectors are `[1, 1, hidden]` in the fla-hub
+        // export (issue #3355) while the graph declares a rank-1 `[hidden]`;
+        // the rows are the same contiguous bytes.
+        [1, 1, width]
+            if name.starts_with("model.layers.")
+                && name.rsplit_once(".attn.").is_some_and(|(_, t)| {
+                    matches!(t, "x_r" | "x_w" | "x_k" | "x_v" | "x_a" | "x_g")
+                }) =>
+        {
+            vec![*width]
+        }
         _ => shape.to_vec(),
     }
 }
@@ -4473,6 +4486,13 @@ impl IreeRaggedLlama {
         unsafe { xla_test_set_slot_store_failure(self.ctx, i32::from(fail)) };
     }
 
+    /// Return `rc` from ragged decode before executing the graph. Zero clears the hook.
+    #[cfg(feature = "test-support")]
+    pub fn test_set_decode_failure(&mut self, rc: i32) {
+        // SAFETY: this engine owns a live context for the duration of the call.
+        unsafe { xla_test_set_decode_failure(self.ctx, rc) };
+    }
+
     /// Fail after writing the first recurrent tensor, with both KV transfers
     /// already complete on a hybrid. This probes the shared validity boundary
     /// between KV and recurrent state; `false` clears either failure mode.
@@ -4725,7 +4745,7 @@ impl IreeRaggedLlama {
     /// Seed one batch slot from a validated owned embeddings payload. The C
     /// shim copies the returned rank-4 KV directly into this slot's rank-5
     /// device cache, sharing the token-prefill slot population path.
-    pub fn prefill_prepared_slot_logits(
+    pub(crate) fn prefill_prepared_slot_logits(
         &mut self,
         slot: usize,
         prepared: &PreparedIreePrefill,
@@ -4862,7 +4882,7 @@ impl IreeRaggedLlama {
     }
 
     /// Seed one batch slot through the sparse DeepStack prefill entry.
-    pub fn prefill_deepstack_prepared_slot_logits(
+    pub(crate) fn prefill_deepstack_prepared_slot_logits(
         &mut self,
         slot: usize,
         prepared: &PreparedIreePrefill,
@@ -5014,7 +5034,7 @@ impl IreeRaggedLlama {
     }
 
     /// Seed one Gemma3n batch slot from owned prepared embeddings and dense PLE.
-    pub fn prefill_gemma3n_prepared_slot_logits(
+    pub(crate) fn prefill_gemma3n_prepared_slot_logits(
         &mut self,
         slot: usize,
         prepared: &PreparedIreePrefill,

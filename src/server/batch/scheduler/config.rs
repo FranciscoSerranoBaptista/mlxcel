@@ -95,7 +95,7 @@ impl BatchScheduler {
             engine: Engine::new(model, CachePool::new(pool_capacity)),
             prefill_queue: PrefillQueue::with_capacity(max_queue_depth),
             active_batch: ActiveBatch::new(max_batch_size),
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             forced_reasoning_message: std::cell::RefCell::new(None),
             sleep_idle: None,
             idle_sleep_due: false,
@@ -130,6 +130,9 @@ impl BatchScheduler {
             // `with_prefill_grant_interval` overrides this later with an
             // explicit CLI value when one was passed.
             prefill_grant_interval: resolve_prefill_grant_interval(None),
+            max_num_batched_tokens: super::super::tick_policy::max_num_batched_tokens_default(),
+            pending_budgeted_step: None,
+            prefill_chunk_override: None,
             paged_admission_watermark: DEFAULT_KV_ADMISSION_WATERMARK,
             decode_ticks_since_prefill_grant: 0,
             shutdown_requested: false,
@@ -145,6 +148,8 @@ impl BatchScheduler {
                 max_batch_prefill.max(1),
             ),
             decode_storage_backend: effective_decode_storage,
+            #[cfg(test)]
+            paged_block_size_override: None,
             vision_caches: Rc::new(ModelVisionCaches::new(
                 crate::vision::feature_cache::DEFAULT_VISION_CACHE_SIZE,
             )),
@@ -162,12 +167,16 @@ impl BatchScheduler {
             prompt_cache_adopted_lineage: std::collections::HashMap::new(),
             prompt_cache_warmups: std::collections::VecDeque::new(),
             kv_cache_mode: KVCacheMode::Fp16,
+            paged_kv_scales: None,
             batch_kv_quant: BatchKvQuantConfig::default(),
             max_kv_size: None,
             shared_kv_budget: None,
             context_retention: ContextRetentionPolicy::default(),
             context_shift_forced_off: false,
             context_shift_fallback_warned: Arc::new(AtomicBool::new(false)),
+            swa_full: false,
+            swa_full_model_type: None,
+            swa_full_no_effect_warned: Arc::new(AtomicBool::new(false)),
             model_owned_slot_holder: None,
             // multimodal prefix-cache sharing stays off until the operator
             // opts in via `with_vlm_prefix_cache` (#124 step c).
@@ -200,6 +209,18 @@ impl BatchScheduler {
             speculative_slice_grant_budget: 0,
             paged_handoff_geometry: None,
             decode_lookahead: None,
+            step_inputs: Default::default(),
+            decode_padding: mlxcel_core::step_inputs::padding_enabled(),
+            decode_graph_mode: mlxcel_core::step_graph::mode(),
+            decode_graph_max_bucket: mlxcel_core::step_graph::max_bucket(),
+            decode_graph_pipeline: mlxcel_core::step_graph::pipeline_requested(),
+            admission_join: admission_join::admission_join_requested(),
+            #[cfg(test)]
+            admission_joins: 0,
+            output_worker: None,
+            decode_pad_rows: Vec::new(),
+            #[cfg(test)]
+            decode_padded_forwards: 0,
             // Honor MLXCEL_FORCE_SYNC=1 as the pipeline kill switch, probed once
             // here (the server worker is long-lived, so a per-tick getenv would
             // be pure overhead).
@@ -248,6 +269,21 @@ impl BatchScheduler {
         self
     }
 
+    /// Set the per-step token budget (`--max-num-batched-tokens`, issue
+    /// #3670). `None` keeps the classic tick alternation; `Some(n)` runs the
+    /// budgeted planner whenever the scheduler can (see
+    /// `BatchScheduler::budget_engaged`). `Some(0)` is treated as unset;
+    /// startup refuses it before it gets here.
+    pub fn with_max_num_batched_tokens(mut self, budget: Option<usize>) -> Self {
+        self.max_num_batched_tokens = budget.filter(|&n| n > 0);
+        self
+    }
+
+    /// Returns the configured per-step token budget. Exposed for tests.
+    pub fn max_num_batched_tokens(&self) -> Option<usize> {
+        self.max_num_batched_tokens
+    }
+
     /// Install the paged KV admission watermark (issue #2088,
     /// `--kv-admission-watermark`): the fraction of the block budget a prefill
     /// admission keeps free for decode growth while rows are decoding. Clamped
@@ -277,10 +313,63 @@ impl BatchScheduler {
     /// `Turbo4Delegated`) the scheduler additionally picks
     /// [`PagedKvLayout::uniform_with_mode`] so per-page sidecars are
     /// reserved, preserving the cross-tenant isolation contract.
+    ///
+    /// [`KVCacheMode::Fp8E4m3`] (issue #3666) is a property of the paged
+    /// pool, not of a sequence's caches: the per-sequence mode stays `Fp16`
+    /// (so every pool-backing gate keyed on `Fp16` still routes sequences into
+    /// the pool, and dense ring caches keep f16), and the pool is told to
+    /// store E4M3 bytes. Scales from the checkpoint come through
+    /// [`Self::with_paged_kv_scales`].
     pub fn with_kv_cache_mode(mut self, mode: KVCacheMode) -> Self {
-        self.kv_cache_mode = mode;
+        self.kv_cache_mode = mode.dense_storage_mode();
+        let kv_dtype = if mode.is_paged_fp8() {
+            mlxcel_core::cache::PagedKvDtype::Fp8E4m3
+        } else {
+            mlxcel_core::cache::PagedKvDtype::Native
+        };
+        let scales = self.paged_kv_scales.clone();
+        // The worker validates fp8 applicability and scales before its memory
+        // plan (`cli::kv_fp8::decide_paged_fp8`), and the pool has no storage
+        // yet, so this cannot fail on the server path. If it ever does, keep
+        // the pool native rather than store a dtype the plan did not size.
+        if let Err(reason) = self.engine.pool_mut().set_paged_kv_dtype(kv_dtype, scales) {
+            tracing::error!("paged KV storage dtype not applied, keeping f16: {reason}");
+            let _ = self
+                .engine
+                .pool_mut()
+                .set_paged_kv_dtype(mlxcel_core::cache::PagedKvDtype::Native, None);
+            self.inject_model_owned_kv_cache_modes();
+            return self;
+        }
+        if mode.is_paged_fp8() {
+            tracing::info!(
+                paged_kv_dtype = kv_dtype.label(),
+                "paged KV pool stores fp8_e4m3 (per-layer scales: {}); dense caches outside the \
+                 pool keep f16",
+                if self.paged_kv_scales.is_some() {
+                    "from the checkpoint"
+                } else {
+                    "1.0"
+                }
+            );
+        }
         self.inject_model_owned_kv_cache_modes();
         self
+    }
+
+    /// Per-layer FP8 dequantization scales from the checkpoint (issue
+    /// #3666). Call before [`Self::with_kv_cache_mode`]; `None` keeps 1.0.
+    pub fn with_paged_kv_scales(
+        mut self,
+        scales: Option<Vec<mlxcel_core::cache::PagedKvScale>>,
+    ) -> Self {
+        self.paged_kv_scales = scales;
+        self
+    }
+
+    /// The paged pool's configured K/V storage dtype (issue #3666).
+    pub fn paged_kv_dtype(&self) -> mlxcel_core::cache::PagedKvDtype {
+        self.engine.pool().paged_kv_dtype()
     }
 
     /// Returns the server-wide KV cache quantization mode (for tests).
@@ -471,6 +560,47 @@ impl BatchScheduler {
         self.context_retention
     }
 
+    /// Enable or disable `--swa-full` full-size sliding-window KV retention
+    /// (issue #3257).
+    pub fn with_swa_full(mut self, swa_full: bool) -> Self {
+        self.swa_full = swa_full;
+        self.engine.pool_mut().set_swa_full(swa_full);
+        self
+    }
+
+    /// Record the model's `model_type` string for the `--swa-full` no-effect
+    /// warning (issue #3257).
+    pub fn with_swa_full_model_type(mut self, model_type: Option<String>) -> Self {
+        self.swa_full_model_type = model_type;
+        self
+    }
+
+    /// Share the worker's one-shot `--swa-full` no-effect warning flag across
+    /// idle sleep/wake cycles (issue #3257).
+    pub fn with_swa_full_no_effect_warned(mut self, warned: Arc<AtomicBool>) -> Self {
+        self.swa_full_no_effect_warned = warned;
+        self
+    }
+
+    /// Log the `--swa-full` no-effect warning once when `--swa-full` is
+    /// requested on a model without scheduler-owned sliding layers (issue
+    /// #3257). Returns whether it logged.
+    pub(crate) fn warn_swa_full_no_effect_once(&self) -> bool {
+        if !self.swa_full
+            || self.has_scheduler_owned_sliding_layers()
+            || self.swa_full_no_effect_warned.swap(true, Ordering::Relaxed)
+        {
+            return false;
+        }
+        let model_type = self.swa_full_model_type.as_deref().unwrap_or("unknown");
+        tracing::warn!(
+            model_type,
+            "--swa-full has no effect for model type '{model_type}': this model has no \
+             scheduler-owned sliding-window layers"
+        );
+        true
+    }
+
     /// Enable experimental VLM prompt-prefix cache sharing (#124 step c,
     /// `--enable-vlm-prefix-cache`).
     ///
@@ -513,8 +643,25 @@ impl BatchScheduler {
     /// worker thread. Applied to the pool when it is lazily created; a failure
     /// (a pool that already has storage) is logged and ignored, because an
     /// unsized slab costs performance, not correctness.
-    pub fn with_paged_slab_blocks(mut self, slab_blocks: Option<usize>) -> Self {
-        if let Err(reason) = self.engine.pool_mut().set_paged_slab_blocks(slab_blocks) {
+    ///
+    /// Since issue #3664 the value is one entry per layer. A uniform vector
+    /// (every family without [`mlxcel_core::generate::LanguageModel::paged_layer_geometry`],
+    /// and the `MLXCEL_PAGED_SLAB_BLOCKS` override) installs exactly the
+    /// single slab size it did before; differing entries install per-layer
+    /// slabs, which also arms the pool's one-time planning-miss warning.
+    pub fn with_paged_slab_blocks(mut self, slab_blocks: Option<Vec<usize>>) -> Self {
+        let result = match slab_blocks.as_deref() {
+            None => self.engine.pool_mut().set_paged_slab_blocks(None),
+            Some([first, rest @ ..]) if rest.iter().all(|n| n == first) => {
+                self.engine.pool_mut().set_paged_slab_blocks(Some(*first))
+            }
+            Some([]) => Ok(()),
+            Some(_) => self
+                .engine
+                .pool_mut()
+                .set_paged_layer_slab_blocks(slab_blocks),
+        };
+        if let Err(reason) = result {
             tracing::warn!("could not install the paged KV slab size: {reason}");
         }
         self

@@ -81,8 +81,13 @@ pub enum VlmRuntimeRef<'a> {
     Idefics2(&'a vision::Idefics2Model),
     /// LFM2-VL (lfm2_vl) runtime.
     Lfm2Vl(&'a vision::Lfm2VlModel),
+    /// LFM3-VL (lfm3_vl) runtime.
+    Lfm3Vl(&'a vision::Lfm3VlModel),
+    /// LFM3-Omni (lfm3_omni) runtime: LFM3-VL vision plus LFM3-Audio speech.
+    Lfm3Omni(&'a crate::models::Lfm3OmniModel),
     /// PLaMo 2.1 VL (plamo2vl) runtime (SigLIP tiles + MLP adapter + PLaMo 2).
     Plamo2Vl(&'a vision::Plamo2VlModel),
+    LlavaOnevision(&'a vision::LlavaOnevisionVLModel),
     GraniteVision(&'a vision::GraniteVisionVLModel),
     Granite4Vision(&'a vision::Granite4VisionVLModel),
     GraniteDocling(&'a vision::GraniteDoclingVlModel),
@@ -90,6 +95,8 @@ pub enum VlmRuntimeRef<'a> {
     DeepSeekOcr2(&'a vision::deepseekocr_2::DeepSeekOcr2VlModel),
     UnlimitedOcr(&'a vision::unlimited_ocr::UnlimitedOcrVlModel),
     DeepSeekVL2(&'a vision::deepseek_vl2::DeepSeekVl2VlModel),
+    /// DeepSeek-V4.1 VLM (ViT + space-to-depth Aligner + engram-masked decoder).
+    DeepSeekV41VLM(&'a vision::deepseek_v41_vl::DeepSeekV41VlModel),
     FastVLM(&'a vision::VisionModule),
     Ernie45MoeVl(&'a vision::ernie4_5_moe_vl::Ernie45MoeVlModel),
     Qwen3OmniMoe(&'a vision::qwen3_omni_moe::Qwen3OmniMoeModel),
@@ -231,7 +238,9 @@ impl LoadedModel {
             | Self::Gemma4VLM(_)
             | Self::Gemma4Unified(_)
             | Self::NemotronHNanoOmniVLM(_)
-            | Self::Qwen3OmniMoe(_) => true,
+            | Self::Qwen3OmniMoe(_)
+            | Self::Lfm3Audio(_)
+            | Self::Lfm3Omni(_) => true,
             _ => false,
         }
     }
@@ -241,13 +250,14 @@ impl LoadedModel {
     ///
     /// Narrower than `supports_audio_input() && video support`: a family can
     /// consume each modality on its own and still have no merge path that
-    /// scatters both into one token stream. Only the encoder-free Gemma 4
-    /// Unified model reaches `merge_multimodal` with video frames and audio
-    /// frames together, so it is the only `true` here. Every other family keeps
-    /// the `Combined video and audio inputs are not supported` refusal.
+    /// scatters both into one token stream. Gemma 4 Unified reaches
+    /// `merge_multimodal` with video frames and audio frames together, and
+    /// LFM3-Omni scatters a separately supplied clip alongside the video frames
+    /// into the shared prompt stream; every other family keeps the
+    /// `Combined video and audio inputs are not supported` refusal.
     #[must_use]
     pub fn supports_video_with_audio(&self) -> bool {
-        matches!(self, Self::Gemma4Unified(_))
+        matches!(self, Self::Gemma4Unified(_) | Self::Lfm3Omni(_))
     }
 
     /// Get the vision module if this is a standard `VisionModule`-backed VLM.
@@ -307,6 +317,8 @@ impl LoadedModel {
             Self::SmolVLM(model) => Some(VlmRuntimeRef::SmolVLM(model)),
             Self::Idefics2(model) => Some(VlmRuntimeRef::Idefics2(model)),
             Self::Lfm2VL(model) => Some(VlmRuntimeRef::Lfm2Vl(model)),
+            Self::Lfm3VL(model) => Some(VlmRuntimeRef::Lfm3Vl(model)),
+            Self::Lfm3Omni(model) => Some(VlmRuntimeRef::Lfm3Omni(model)),
             Self::Plamo2VLM(model) => Some(VlmRuntimeRef::Plamo2Vl(model)),
             Self::Gemma3VLM(vlm) => Some(VlmRuntimeRef::Standard(&vlm.vision)),
             Self::Llama4VLM(vlm) => Some(VlmRuntimeRef::Standard(&vlm.vision)),
@@ -317,6 +329,7 @@ impl LoadedModel {
             } else {
                 VlmRuntimeRef::Standard(&vlm.vision)
             }),
+            Self::LlavaOnevisionVLM(model) => Some(VlmRuntimeRef::LlavaOnevision(model)),
             Self::GraniteVisionVLM(model) => Some(VlmRuntimeRef::GraniteVision(model)),
             Self::Granite4VisionVLM(model) => Some(VlmRuntimeRef::Granite4Vision(model)),
             Self::GraniteDoclingVLM(model) => Some(VlmRuntimeRef::GraniteDocling(model)),
@@ -324,6 +337,7 @@ impl LoadedModel {
             Self::DeepSeekOcr2VLM(model) => Some(VlmRuntimeRef::DeepSeekOcr2(model)),
             Self::UnlimitedOcrVLM(model) => Some(VlmRuntimeRef::UnlimitedOcr(model)),
             Self::DeepSeekVL2(model) => Some(VlmRuntimeRef::DeepSeekVL2(model)),
+            Self::DeepSeekV41VLM(model) => Some(VlmRuntimeRef::DeepSeekV41VLM(model)),
             Self::FastVLM(vlm) => Some(VlmRuntimeRef::FastVLM(&vlm.vision)),
             Self::Ernie45MoeVLM(model) => Some(VlmRuntimeRef::Ernie45MoeVl(model)),
             Self::HunyuanVLM(model) => Some(VlmRuntimeRef::HunyuanVl(model)),
@@ -355,7 +369,7 @@ impl LoadedModel {
     /// fallback slot can no longer leak across requests.
     ///
     /// Covers the Qwen VL family (including GLM-4V, GLM-4V-MoE and Cohere
-    /// Compass), Qwen3-Omni, PaddleOCR-VL, ERNIE-4.5-MoE-VL and Hunyuan-VL
+    /// Compass), MiniCPM-V 4.7, Qwen3-Omni, PaddleOCR-VL, ERNIE-4.5-MoE-VL and Hunyuan-VL
     /// (#2634); a no-op for every other model. The caller passes the id the
     /// scheduler already allocated for this request; the VLM runtime then
     /// transfers the fallback slot's MRoPE state into its per-`SequenceId`
@@ -368,6 +382,9 @@ impl LoadedModel {
             // way (#2567).
             Some(VlmRuntimeRef::Qwen3OmniMoe(omni)) => {
                 omni.text_model.bind_mrope_state_to_sequence(seq_id);
+            }
+            Some(VlmRuntimeRef::MiniCPMV46(model)) if model.uses_canvas() => {
+                model.text_model.bind_mrope_state_to_sequence(seq_id)
             }
             Some(VlmRuntimeRef::PaddleOcr(paddle)) => paddle.bind_mrope_state_to_sequence(seq_id),
             Some(VlmRuntimeRef::Ernie45MoeVl(ernie)) => ernie.bind_mrope_state_to_sequence(seq_id),
@@ -412,6 +429,9 @@ impl LoadedModel {
                     omni.text_model.take_deepstack_entry(seq_id),
                 )
             }
+            Some(VlmRuntimeRef::MiniCPMV46(model)) if model.uses_canvas() => {
+                qwen_vl::QwenVlMRopeSnapshot::mrope_only(model.text_model.take_mrope_entry(seq_id))
+            }
             Some(VlmRuntimeRef::PaddleOcr(paddle)) => {
                 qwen_vl::QwenVlMRopeSnapshot::mrope_only(paddle.text_model.take_mrope_entry(seq_id))
             }
@@ -451,6 +471,11 @@ impl LoadedModel {
             }
             // These families carry no DeepStack state; only the MRoPE half
             // of the snapshot is ever populated for them.
+            Some(VlmRuntimeRef::MiniCPMV46(model)) if model.uses_canvas() => {
+                if let (Some(entry), _) = snapshot.into_parts() {
+                    model.text_model.install_mrope_entry(seq_id, entry);
+                }
+            }
             Some(VlmRuntimeRef::PaddleOcr(paddle)) => {
                 if let (Some(entry), _) = snapshot.into_parts() {
                     paddle.text_model.install_mrope_entry(seq_id, entry);
@@ -661,6 +686,9 @@ impl LoadedModel {
             Some(VlmRuntimeRef::Qwen3OmniMoe(omni)) => {
                 omni.text_model.clear_mrope_state();
                 omni.text_model.clear_deepstack_state();
+            }
+            Some(VlmRuntimeRef::MiniCPMV46(model)) if model.uses_canvas() => {
+                model.text_model.clear_mrope_state()
             }
             Some(VlmRuntimeRef::PaddleOcr(paddle)) => paddle.text_model.clear_mrope_state(),
             Some(VlmRuntimeRef::Ernie45MoeVl(ernie)) => ernie.text_model.clear_mrope_state(),

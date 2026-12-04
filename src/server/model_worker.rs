@@ -65,6 +65,9 @@ pub(crate) struct WorkerSchedulerConfig {
     /// `MLXCEL_PREFILL_GRANT_INTERVAL` override or the shipped default;
     /// `Some(0)` disables the grant (pre-#1011 unbounded parked wait).
     pub prefill_grant_interval: Option<usize>,
+    /// #3670: `--max-num-batched-tokens`, the per-step token budget. `None`
+    /// keeps the tick alternation.
+    pub max_num_batched_tokens: Option<usize>,
     pub enable_preemption: bool,
     pub preemption_policy: crate::server::config::PreemptionPolicy,
     /// Maximum number of requests to batch together for prefill (default: 1).
@@ -141,6 +144,9 @@ pub(crate) struct WorkerSchedulerConfig {
     /// `--context-shift` / `--keep`). Default: shifting disabled, which makes
     /// the bound a hard stop rather than a silent trim.
     pub context_retention: crate::server::batch::ContextRetentionPolicy,
+    /// Opt-in full-size sliding-window KV retention (`--swa-full`, issue
+    /// #3257). Default `false`.
+    pub swa_full: bool,
     /// paged KV pool block-budget directive (epic #116 #122 b3,
     /// `--kv-cache-budget`).
     ///
@@ -212,6 +218,8 @@ pub(crate) struct WorkerSchedulerConfig {
     /// cap. Only the DiffusionGemma worker loop reads it; autoregressive
     /// models ignore it.
     pub max_denoising_steps: Option<usize>,
+    /// Number of denoising steps between streamed diffusion progress updates.
+    pub diffusing_interval: usize,
     /// serve-level `--diffusion-sampler` selection (diffusion models only).
     ///
     /// `"entropy-bound"` (default) or `"confidence-threshold"`; parsed once on
@@ -250,6 +258,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
     request_rx: mpsc::Receiver<ModelRequest>,
     loaded: Arc<AtomicBool>,
     snapshot_reuse_capable: Arc<AtomicBool>,
+    paged_sliding_capable: Arc<AtomicBool>,
     chat_unavailable: Arc<AtomicBool>,
     worker_model_id: String,
     sched_config: WorkerSchedulerConfig,
@@ -280,11 +289,25 @@ pub(crate) fn spawn_model_worker_with_batch_config(
             // `load_model()` around its own task queue.
             let mut request_rx = request_rx;
             let mut pending_request: Option<ModelRequest> = None;
+            // The CUDA startup memory plan (issue #3664) runs once per worker:
+            // an idle-sleep wake reuses it, because the allocator limit it
+            // installed would otherwise skew a second plan's free-memory read.
+            let mut startup_memory_plan: Option<Option<crate::server::memory_plan::MemoryPlan>> =
+                None;
             // One per worker (that is, per model): the scheduler rebuilt on
             // every wake shares it, so the context-shift fallback warning is
             // logged once per model, not once per process (issue #2783).
             let context_shift_fallback_warned =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let swa_full_no_effect_warned =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let swa_full_model_type = std::fs::read_to_string(model_path.join("config.json"))
+                .ok()
+                .and_then(|raw| {
+                    let sanitized = crate::models::sanitize_config_json(&raw);
+                    serde_json::from_str::<serde_json::Value>(&sanitized).ok()
+                })
+                .and_then(|cfg| crate::execution::config_fields::kv_decoder_model_type(&cfg));
             loop {
                 tracing::info!("Model worker thread starting, loading model...");
 
@@ -405,6 +428,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         }
                         snapshot_reuse_capable
                             .store(model.supports_snapshot_reuse(), Ordering::Release);
+                        paged_sliding_capable
+                            .store(model.supports_paged_sliding_state(), Ordering::Release);
                         (model, tokenizer)
                     }
                     Err(err) => {
@@ -491,6 +516,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             sampler,
                             confidence_threshold: sched_config.diffusion_threshold,
                             max_denoising_steps: sched_config.max_denoising_steps,
+                            diffusing_interval: sched_config.diffusing_interval,
                         };
                         crate::server::diffusion_worker::run_diffusion_worker_loop(
                             &diffusion,
@@ -784,31 +810,154 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // block count now (the model's geometry is known) and install it on
                 // the scheduler's pool below. A no-op (unbounded) when the flag is
                 // unset. Computed before `model` is moved into `with_config`.
+                // #3664: per-layer KV geometry (Gemma 4 today); `None` keeps the
+                // uniform sizing every other family had before.
+                let paged_geometry = model.paged_layer_geometry();
+                let paged_block_size = crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE;
+                // #3666: an FP8 pool stores one byte per element, so every
+                // pool-side size (block cost, slabs, retained rows) halves.
+                // Layers outside the pool keep f16.
+                // Only a sequence whose KV lives in the paged pool stores fp8:
+                // a dense `KVCache` family on a paged decode backend, or a
+                // paged-sliding family. Model-owned state, scheduler-owned
+                // state kept dense (Gemma 4 with `MLXCEL_PAGED_SLIDING=0`)
+                // and the dense decode
+                // backend stay f16, so they are planned at two bytes and the
+                // pool is left native.
+                let kv_in_pool = model.supports_paged_sliding_state()
+                    || (model.sequence_state_layout().backend
+                        == mlxcel_core::cache::SequenceStateBackend::DenseKvCache
+                        && sched_config.decode_storage_backend
+                            != crate::server::DecodeStorageBackend::Dense);
+                // #3666: decide fp8 once, before the plan, so the halved plan,
+                // the block budget and the pool dtype cannot disagree. A
+                // disaggregated node (its handoff ships f16 blocks without
+                // scales) and `--kv-bits` batch quantization (its int8/Turbo
+                // layout is not pool-backed fp16) stay f16. Scales are read for
+                // the pool's layer count (a paged-sliding pool is sized by the
+                // layer-state kinds) and dropped with a warning when they do
+                // not validate.
+                let fp8_requested = sched_config.kv_cache_mode.is_paged_fp8();
+                let pool_layers = model
+                    .layer_state_kinds()
+                    .filter(|_| model.supports_paged_sliding_state())
+                    .map_or_else(|| model.num_layers(), |kinds| kinds.len());
+                let fp8 = crate::cli::kv_fp8::decide_paged_fp8(
+                    fp8_requested,
+                    kv_in_pool,
+                    sched_config.serving_mode
+                        != crate::distributed::disaggregated::ServingMode::Hybrid,
+                    sched_config.batch_kv_quant.is_enabled(),
+                    if fp8_requested {
+                        crate::cli::kv_fp8::read_checkpoint_kv_scales(&model_path, pool_layers)
+                    } else {
+                        None
+                    },
+                    pool_layers,
+                );
+                if let Some(warning) = fp8.warning.as_deref() {
+                    tracing::warn!("{warning}");
+                }
+                let pool_one_byte = fp8.apply;
+                let scheduler_kv_mode = if fp8_requested && !fp8.apply {
+                    mlxcel_core::cache::KVCacheMode::Fp16
+                } else {
+                    sched_config.kv_cache_mode
+                };
+                let paged_kv_scales = fp8.scales;
+                let retained_rows = match (
+                    paged_geometry.as_deref(),
+                    sched_config.prompt_cache.as_ref(),
+                ) {
+                    (Some(geometry), Some(store)) => {
+                        crate::memory_estimate::prompt_cache_retained_rows(
+                            geometry,
+                            paged_block_size,
+                            pool_one_byte,
+                            store.capacity_bytes() as u64,
+                        )
+                    }
+                    _ => 0,
+                };
+
+                // #3664: the CUDA server plans memory once at startup and turns
+                // the `auto` KV budget into the measured byte budget.
+                if startup_memory_plan.is_none() {
+                    startup_memory_plan = Some(
+                        match run_startup_memory_plan(
+                            &model_path,
+                            &model,
+                            paged_geometry.as_deref(),
+                            &sched_config,
+                            effective_max_batch_size,
+                            effective_max_kv_size,
+                            retained_rows,
+                            pool_one_byte,
+                        ) {
+                            Ok(plan) => plan,
+                            Err(message) => {
+                                chat_unavailable.store(true, Ordering::Release);
+                                tracing::error!("{message}");
+                                return;
+                            }
+                        },
+                    );
+                }
+                let planned = startup_memory_plan.flatten();
+                let kv_cache_budget = match planned {
+                    Some(plan) => Some(crate::memory_estimate::PagedBudgetDirective::Bytes(
+                        plan.pool_budget_bytes()
+                            .saturating_add(plan.inputs.workspace_bytes),
+                    )),
+                    None => sched_config.kv_cache_budget,
+                };
+
                 let paged_block_budget = resolve_worker_paged_block_budget(
                     &model_path,
                     &model,
                     effective_max_batch_size,
-                    sched_config.kv_cache_budget,
+                    kv_cache_budget,
+                    paged_geometry.as_deref(),
+                    pool_one_byte,
                 );
 
                 // #899: size the paged pool's slab so a layer's rows stay in one
                 // contiguous buffer, which is what the fused decode kernels
                 // require. Derived from the same configuration the KV budget was,
-                // and clamped by it. `None` leaves the pool default alone.
-                let paged_slab_blocks = crate::memory_estimate::resolve_paged_slab_blocks(
+                // and clamped by it. `None` leaves the pool default alone. #3664:
+                // one size per layer, a sliding layer sized for its window.
+                let paged_slab_blocks = crate::memory_estimate::resolve_paged_layer_slab_blocks(
                     &model_path,
                     model.num_layers(),
-                    crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE,
+                    paged_block_size,
                     effective_max_batch_size.max(1) as u64,
                     effective_max_kv_size.unwrap_or(0) as u64,
-                    false,
+                    pool_one_byte,
                     paged_block_budget,
+                    paged_geometry.as_deref(),
+                    retained_rows,
                 );
-                if let Some(blocks) = paged_slab_blocks {
+                if let Some(blocks) = paged_slab_blocks.as_deref() {
                     tracing::info!(
-                        "Paged KV slab size: {blocks} blocks per layer \
-                     (fused decode serves a layer only while its rows fit one slab)"
+                        "Paged KV slabs: {} (fused decode serves a layer only while its rows \
+                         fit one slab)",
+                        crate::memory_estimate::describe_layer_slabs(
+                            paged_geometry.as_deref(),
+                            blocks
+                        ),
                     );
+                    if let (Some(plan), Some(geometry)) = (planned, paged_geometry.as_deref()) {
+                        log_kv_capacity(
+                            &plan,
+                            geometry,
+                            blocks,
+                            paged_block_size,
+                            effective_max_batch_size.max(1),
+                            effective_max_kv_size.unwrap_or(0),
+                            retained_rows,
+                            pool_one_byte,
+                        );
+                    }
                 }
 
                 let mut scheduler = super::super::batch::BatchScheduler::with_config(
@@ -835,6 +984,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // bound a parked chunked prefill's wait behind a live decode batch
                 // with --prefill-grant-interval (#1011).
                 .with_prefill_grant_interval(sched_config.prefill_grant_interval)
+                // plan each tick against --max-num-batched-tokens (#3670).
+                .with_max_num_batched_tokens(sched_config.max_num_batched_tokens)
                 .with_token_bias(token_bias)
                 .with_xtc_newline_token_ids(xtc_newline_token_ids)
                 .with_reasoning_budget(sched_config.reasoning_budget, thinking_ids)
@@ -842,7 +993,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // b10621 idle sleep (#1440): the worker rebuilds this scheduler on
                 // every wake, so nothing may be moved out of `sched_config`.
                 .with_sleep_idle_seconds(sched_config.sleep_idle_seconds)
-                .with_kv_cache_mode(sched_config.kv_cache_mode)
+                .with_paged_kv_scales(paged_kv_scales)
+                .with_kv_cache_mode(scheduler_kv_mode)
                 .with_batch_kv_quant(sched_config.batch_kv_quant)
                 // cap plain KVCache growth to --max-kv-size when set.
                 .with_max_kv_size(effective_max_kv_size)
@@ -855,6 +1007,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // b10621 context-retention policy (#1472).
                 .with_context_retention(sched_config.context_retention)
                 .with_context_shift_fallback_warned(context_shift_fallback_warned.clone())
+                // opt-in full-size sliding-window retention (#3257).
+                .with_swa_full(sched_config.swa_full)
+                .with_swa_full_model_type(swa_full_model_type.clone())
+                .with_swa_full_no_effect_warned(swa_full_no_effect_warned.clone())
                 // install the resolved paged KV block budget (epic #116 #122 b3).
                 .with_paged_block_budget(paged_block_budget)
                 // keep decode headroom at admission under that budget (#2088).
@@ -889,6 +1045,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         ),
                     ),
                 );
+                // #3670: say once when a configured token budget cannot apply.
+                scheduler.warn_budget_inactive_once();
 
                 // The request that woke this worker from idle sleep is prefilled by
                 // the scheduler it just rebuilt, not answered separately (#1440):
@@ -922,7 +1080,12 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             scheduler.serve();
                         }
                     }
-                    ServingMode::Hybrid | ServingMode::Router => scheduler.serve(),
+                    ServingMode::Hybrid | ServingMode::Router => {
+                        // Detokenization and streaming off the scheduler
+                        // thread (#3669, CUDA only).
+                        scheduler.enable_output_thread();
+                        scheduler.serve();
+                    }
                 }
 
                 // The loop ends here unless the idle window expired. A serving
@@ -976,6 +1139,102 @@ pub(crate) fn spawn_model_worker_with_batch_config(
             }
         })
     })
+}
+
+/// Run the CUDA server startup memory plan when it applies (issue #3664).
+///
+/// `Ok(None)` when it does not: a non-CUDA backend (Metal and ROCm keep their
+/// startup path), a model without per-layer geometry, dense decode storage, an
+/// explicit or disabled `--kv-cache-budget`, or `MLXCEL_PAGED_SLAB_BLOCKS` set
+/// (a benchmark override of the slab sizes the plan would account for).
+/// `Err` is a startup failure: the slabs for `--parallel` sequences at the
+/// per-slot context do not fit.
+fn run_startup_memory_plan(
+    model_path: &std::path::Path,
+    model: &LoadedModel,
+    geometry: Option<&[mlxcel_core::cache::PagedLayerGeometry]>,
+    sched_config: &WorkerSchedulerConfig,
+    batch: usize,
+    per_slot_ctx: Option<usize>,
+    retained_rows: usize,
+    pool_one_byte: bool,
+) -> Result<Option<crate::server::memory_plan::MemoryPlan>, String> {
+    use crate::server::memory_plan;
+    if !memory_plan::startup_memory_plan_applies(mlxcel_core::hardware::gpu_backend_kind()) {
+        return Ok(None);
+    }
+    let Some(geometry) = geometry.filter(|g| g.len() == model.num_layers()) else {
+        return Ok(None);
+    };
+    if !matches!(
+        sched_config.kv_cache_budget,
+        Some(crate::memory_estimate::PagedBudgetDirective::Auto)
+    ) || matches!(
+        sched_config.decode_storage_backend,
+        crate::server::DecodeStorageBackend::Dense
+    ) || std::env::var_os(crate::memory_estimate::PAGED_SLAB_BLOCKS_ENV).is_some()
+    {
+        return Ok(None);
+    }
+    let chunk = sched_config.prefill_chunk_policy.alone.max(1);
+    let profile_tokens = sched_config
+        .max_batch_prefill_tokens
+        .map_or(chunk, |cap| cap.clamp(1, chunk));
+    let plan = memory_plan::plan_worker_memory(
+        model,
+        memory_plan::WorkerPlanRequest {
+            model_path,
+            geometry,
+            block_size: crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE,
+            batch: batch.max(1) as u64,
+            per_slot_ctx: per_slot_ctx.unwrap_or(0) as u64,
+            retained_rows,
+            profile_tokens,
+            pool_one_byte,
+        },
+    )?;
+    tracing::info!(
+        profile_tokens,
+        "Startup memory plan (--gpu-memory-utilization {:.2}): {}",
+        memory_plan::gpu_memory_utilization(),
+        plan.summary()
+    );
+    Ok(Some(plan))
+}
+
+/// Log the planned KV capacity (issue #3664).
+fn log_kv_capacity(
+    plan: &crate::server::memory_plan::MemoryPlan,
+    geometry: &[mlxcel_core::cache::PagedLayerGeometry],
+    slabs: &[usize],
+    block_size: usize,
+    batch: usize,
+    per_slot_ctx: usize,
+    retained_rows: usize,
+    pool_one_byte: bool,
+) {
+    use mlxcel_core::cache::PagedLayerKind;
+    let full_rows = geometry
+        .iter()
+        .zip(slabs)
+        .filter(|(g, _)| matches!(g.kind, PagedLayerKind::Full) && g.in_pool())
+        .map(|(_, rows)| rows.saturating_sub(retained_rows))
+        .min();
+    let full_tokens = full_rows.map_or(0, |rows| rows.saturating_mul(block_size));
+    let per_slot = if per_slot_ctx == 0 {
+        crate::memory_estimate::DEFAULT_CTX_LEN as usize
+    } else {
+        per_slot_ctx
+    };
+    tracing::info!(
+        kv_budget_bytes = plan.kv_budget_bytes,
+        kv_need_bytes = plan.inputs.kv_need_bytes,
+        prompt_cache_rows_per_layer = retained_rows,
+        kv_pool_dtype = if pool_one_byte { "fp8_e4m3" } else { "f16" },
+        "KV capacity: {full_tokens} full-attention tokens ({} sequences at {per_slot} tokens per \
+         slot), sliding layers sized for {batch} sequences",
+        full_tokens / per_slot.max(1),
+    );
 }
 
 /// Drive the live disaggregated serving role for a non-hybrid worker (#126
@@ -1083,6 +1342,8 @@ fn resolve_worker_paged_block_budget(
     model: &LoadedModel,
     batch: usize,
     directive: Option<crate::memory_estimate::PagedBudgetDirective>,
+    geometry: Option<&[mlxcel_core::cache::PagedLayerGeometry]>,
+    pool_one_byte: bool,
 ) -> Option<usize> {
     let directive = directive?;
     // Explicit opt-out: leave the pool unbounded without the "geometry
@@ -1096,15 +1357,17 @@ fn resolve_worker_paged_block_budget(
     }
     let num_layers = model.num_layers();
     let block_size = crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE;
-    // The paged pool stores Fp16; Int8 / Turbo sequences keep dense caches and
-    // ignore the budget, so the per-block cost is computed at Fp16.
-    let blocks = crate::memory_estimate::resolve_paged_block_budget(
+    // The paged pool stores Fp16, or FP8 E4M3 (one byte) under #3666;
+    // Int8 / Turbo sequences keep dense caches and ignore the budget, so the
+    // per-block cost is computed at the pool's own width.
+    let blocks = crate::memory_estimate::resolve_paged_block_budget_with_geometry(
         model_path,
         num_layers,
         block_size,
         batch.max(1) as u64,
-        false,
+        pool_one_byte,
         directive,
+        geometry,
     );
     match blocks {
         Some(n) if n > 0 => {
@@ -1134,8 +1397,8 @@ fn resolve_worker_paged_block_budget(
                         num_layers,
                         batch.max(1) as u64,
                     );
-                    let per_block = crate::memory_estimate::paged_block_bytes(
-                        model_path, num_layers, block_size, false,
+                    let per_block = crate::memory_estimate::paged_block_bytes_with_geometry(
+                        model_path, num_layers, block_size, false, geometry,
                     );
                     // Unreachable in practice: `resolve_paged_block_budget`
                     // returns `None`, not `Some(0)`, when the per-block cost is
@@ -1208,7 +1471,7 @@ pub(crate) fn resolve_worker_token_bias(
         );
         return mlxcel_core::sampling::TokenBiasMap::default();
     };
-    let json_path = model_path.join("tokenizer.json");
+    let json_path = crate::tokenizer::resolved_tokenizer_json_path(model_path);
     let json_bytes = match std::fs::read(&json_path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -1253,6 +1516,7 @@ pub(crate) fn spawn_legacy_model_worker(
     request_rx: mpsc::Receiver<ModelRequest>,
     loaded: Arc<AtomicBool>,
     snapshot_reuse_capable: Arc<AtomicBool>,
+    paged_sliding_capable: Arc<AtomicBool>,
     chat_unavailable: Arc<AtomicBool>,
     worker_model_id: String,
     batch_metrics: Arc<BatchMetrics>,
@@ -1345,6 +1609,8 @@ pub(crate) fn spawn_legacy_model_worker(
                     }
                     snapshot_reuse_capable
                         .store(model.supports_snapshot_reuse(), Ordering::Release);
+                    paged_sliding_capable
+                        .store(model.supports_paged_sliding_state(), Ordering::Release);
                     loaded.store(true, Ordering::Release);
                     (model, tokenizer)
                 }
@@ -1848,6 +2114,20 @@ pub(crate) fn prepare_request_vlm_embeddings(
     // any media byte is fetched.
     if !videos.is_empty() {
         if !audio.is_empty() {
+            // LFM3-Omni scatters a separately supplied clip alongside the video
+            // frames (issue #3216); Gemma 4 Unified merges both through its own
+            // path. Every other family refuses the combination.
+            if let LoadedModel::Lfm3Omni(omni) = model {
+                return prepare_lfm3_omni_embeddings(
+                    omni,
+                    tokenizer,
+                    prompt_tokens,
+                    images,
+                    videos,
+                    audio,
+                    video_knobs,
+                );
+            }
             let unified = match model {
                 LoadedModel::Gemma4Unified(unified) if model.supports_video_with_audio() => unified,
                 _ => {
@@ -1955,6 +2235,55 @@ pub(crate) fn prepare_request_vlm_embeddings(
             end_of_turn_token_id,
         )? {
             return Ok(Some(embeddings));
+        }
+        // LFM3-Omni: images, one clip and (through the video branch) clips in
+        // one prompt. This arm covers audio-only and image+audio; the video
+        // branches call the same preparation helper (issue #3216).
+        if let LoadedModel::Lfm3Omni(omni) = model {
+            return prepare_lfm3_omni_embeddings(
+                omni,
+                tokenizer,
+                prompt_tokens,
+                images,
+                &[],
+                audio,
+                video_knobs,
+            );
+        }
+        // LFM3-Audio: the clip is expanded into the `<|audio|>` run of the
+        // rendered user turn and the projected encoder rows replace those
+        // placeholder embeddings. One clip per prompt.
+        if let LoadedModel::Lfm3Audio(audio_model) = model {
+            if audio.len() != 1 {
+                anyhow::bail!("LFM3-Audio accepts one audio clip per prompt");
+            }
+            let (samples, sample_rate) =
+                crate::audio::feature_extractor::load_wav_from_bytes(&audio[0])
+                    .map_err(|e| anyhow!("WAV decode failed: {e}"))?;
+            let samples = crate::audio::whisper_mel::resample_to_16k(&samples, sample_rate);
+            let (features, lengths, max_frames) =
+                crate::audio::lfm3_audio::features::extract_features(&[samples]);
+            let features = mlxcel_core::from_slice_f32(
+                &features,
+                &[
+                    1,
+                    crate::audio::lfm3_audio::config::NUM_MEL_BINS as i32,
+                    max_frames as i32,
+                ],
+            );
+            let media = crate::audio::lfm3_audio::SlotMedia {
+                audio_features: Some(features),
+                feature_lengths: lengths,
+                audio_out_codes: None,
+            };
+            let (ids, embeds) = audio_model
+                .prepare_inputs(prompt_tokens, &media)
+                .map_err(|e| anyhow!("{e}"))?;
+            *prompt_tokens = ids;
+            return Ok(Some(InputEmbeddings {
+                inputs_embeds: embeds,
+                attention_mask_4d: None,
+            }));
         }
         match prepare_nemotron_h_nano_omni_audio_embeddings(
             model,
@@ -3351,9 +3680,52 @@ fn prepare_request_video_embeddings(
         );
     }
 
+    if let LoadedModel::LlavaOnevisionVLM(onevision) = model {
+        let clips = decode_request_videos(videos, video_knobs)?;
+        let stills = if images.is_empty() {
+            Vec::new()
+        } else {
+            decode_request_images(images)?
+        };
+        return crate::multimodal::llava_onevision::prepare_media(
+            onevision,
+            prompt_tokens,
+            &stills,
+            &clips,
+        )
+        .map(Some);
+    }
+
     // Kimi-VL / Kimi-VL 2.5 (kimi_k25) MoonViT 3D video path (issue #551).
     if let LoadedModel::KimiVL(kimi) = model {
         return prepare_kimi_vl_video_embeddings(kimi, prompt_tokens, images, videos, video_knobs);
+    }
+
+    // LFM3-Omni: the same collection of the LFM3-VL video path plus optional
+    // image frames and speech, and the Omni index-sum timestamps (issue #3216).
+    if let LoadedModel::Lfm3Omni(omni) = model {
+        return prepare_lfm3_omni_embeddings(
+            omni,
+            tokenizer,
+            prompt_tokens,
+            images,
+            videos,
+            &[],
+            video_knobs,
+        );
+    }
+
+    // LFM3-VL: pre-sampled frames with the reference's own count rule and
+    // per-temporal-group timestamp markers (issue #3208).
+    if let LoadedModel::Lfm3VL(lfm3) = model {
+        return prepare_lfm3_vl_video_embeddings(
+            lfm3,
+            tokenizer,
+            prompt_tokens,
+            images,
+            videos,
+            video_knobs,
+        );
     }
 
     // Qwen-VL video path (issue #1166): shared image/video patchifier,
@@ -3874,6 +4246,348 @@ fn qwen_vl_embeddings_from_sampled_videos(
     Ok(embeddings)
 }
 
+/// Decode and prepare an LFM3-VL request that carries one or more `video_url`
+/// clips (issue #3208).
+///
+/// Each clip is sampled with the reference's own rule
+/// ([`crate::vision::processors::lfm3_vl::sample_frame_indices`]), resized and
+/// patchified in the LFM3 order, and its `<|video|>` placeholder is expanded
+/// into one timestamped block per temporal group. Companion images, when
+/// present, are processed and merged first, matching the reference model's
+/// `get_input_embeddings` order.
+#[allow(clippy::too_many_arguments)]
+fn prepare_lfm3_vl_video_embeddings(
+    model: &crate::vision::Lfm3VlModel,
+    tokenizer: &MlxcelTokenizer,
+    prompt_tokens: &mut Vec<i32>,
+    images: &[Vec<u8>],
+    videos: &[crate::server::media::ResolvedVideo],
+    video_knobs: crate::multimodal::video::VideoFrameKnobs,
+) -> Result<Option<InputEmbeddings>> {
+    use crate::multimodal::video;
+    use crate::vision::processors::lfm3_vl::{
+        Lfm3VlProcessor, group_seconds, sample_frame_indices,
+    };
+
+    if !video::ffmpeg_available() {
+        return Err(anyhow!(
+            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
+             on macOS or `apt install ffmpeg` on Linux) and retry."
+        ));
+    }
+
+    let config = model.processor.video_config();
+    let limits = video::VideoLimits::from_env();
+    let min_frames = video_knobs
+        .min_frames
+        .unwrap_or(config.min_frames)
+        .max(config.min_frames);
+    let count_override = video_knobs.num_frames;
+
+    let mut sampled = Vec::with_capacity(videos.len());
+    for resolved in videos.iter() {
+        let target_fps = resolved.fps.unwrap_or(config.fps);
+        let canonical = resolved.source.canonical_path().to_path_buf();
+        let sampler = |total: usize, source_fps: f64| {
+            let result = match count_override {
+                Some(count) => Lfm3VlProcessor::sampled_indices_for_count(
+                    total,
+                    count,
+                    min_frames,
+                    config.max_frames,
+                ),
+                None => sample_frame_indices(
+                    total,
+                    source_fps,
+                    target_fps,
+                    min_frames,
+                    config.max_frames,
+                ),
+            };
+            result.map_err(|message| video::VideoError::Extract {
+                path: canonical.clone(),
+                message,
+            })
+        };
+        let clip =
+            video::load_video_source_frames_at_with_fps(&resolved.source, &limits, None, sampler)
+                .map_err(|err| {
+                anyhow!(
+                    "Failed to load LFM3-VL video {:?}: {}",
+                    resolved.source.canonical_path(),
+                    err
+                )
+            })?;
+        sampled.push(clip);
+    }
+
+    // Images first, then videos, exactly like the reference merge order.
+    let image_pixels = if images.is_empty() {
+        None
+    } else {
+        let decoded = decode_request_images(images)?;
+        let (pixel_values, grid_thw) = model
+            .processor
+            .preprocess_images(&decoded)
+            .map_err(anyhow::Error::msg)?;
+        crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_image_tokens(
+            prompt_tokens,
+            model.image_token_id,
+            &grid_thw,
+            model.spatial_merge_size,
+        )?;
+        Some(crate::vision::lfm3_vl::Lfm3VlPixels {
+            pixel_values,
+            grid_thw,
+        })
+    };
+
+    let temporal_patch_size = model.processor.temporal_patch_size();
+    let timing: Vec<(Vec<usize>, f64)> = sampled
+        .iter()
+        .map(|clip| (clip.frame_indices.clone(), clip.source_fps))
+        .collect();
+    let frame_groups: Vec<Vec<image::DynamicImage>> =
+        sampled.into_iter().map(|clip| clip.frames).collect();
+    let (video_pixels, video_grids) = model
+        .processor
+        .preprocess_videos(&frame_groups)
+        .map_err(anyhow::Error::msg)?;
+    let seconds: Vec<Vec<f64>> = timing
+        .iter()
+        .map(|(indices, fps)| group_seconds(indices, *fps, temporal_patch_size))
+        .collect();
+    let encode_text = |text: &str| -> Result<Vec<i32>> {
+        let ids = tokenizer
+            .encode(text, false)
+            .map_err(|err| anyhow!("Failed to tokenize LFM3-VL video timestamp: {err}"))?;
+        Ok(ids.into_iter().map(|id| id as i32).collect())
+    };
+    crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_video_tokens(
+        prompt_tokens,
+        model.video_token_id,
+        model.vision_start_token_id,
+        model.vision_end_token_id,
+        model.spatial_merge_size,
+        &video_grids,
+        &seconds,
+        encode_text,
+    )?;
+    let video_pixels = crate::vision::lfm3_vl::Lfm3VlPixels {
+        pixel_values: video_pixels,
+        grid_thw: video_grids,
+    };
+
+    let input_ids = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
+    let embeddings = model
+        .get_input_embeddings(&input_ids, image_pixels.as_ref(), Some(&video_pixels))
+        .map_err(anyhow::Error::msg)?;
+    Ok(Some(embeddings))
+}
+
+/// Prepare an LFM3-Omni request that may carry images, `video_url` clips and one
+/// `input_audio` clip in the same prompt (issue #3216).
+///
+/// Every placeholder gets exactly one vision span pair first
+/// ([`wrap_media_tokens`]), then the image runs expand, then the video runs (one
+/// timestamped block per temporal group with the Omni index-sum rule), then the
+/// speech placeholders expand. The single embedding pass scatters images, videos
+/// and projected speech in that order, matching the reference model's
+/// `get_input_embeddings`.
+///
+/// [`wrap_media_tokens`]: crate::vision::processors::lfm3_omni::wrap_media_tokens
+#[allow(clippy::too_many_arguments)]
+fn prepare_lfm3_omni_embeddings(
+    omni: &crate::models::Lfm3OmniModel,
+    tokenizer: &MlxcelTokenizer,
+    prompt_tokens: &mut Vec<i32>,
+    images: &[Vec<u8>],
+    videos: &[crate::server::media::ResolvedVideo],
+    audio_data: &[Vec<u8>],
+    video_knobs: crate::multimodal::video::VideoFrameKnobs,
+) -> Result<Option<InputEmbeddings>> {
+    use crate::multimodal::video;
+    use crate::vision::processors::lfm3_omni as omni_processor;
+    use crate::vision::processors::lfm3_vl::{Lfm3VlProcessor, sample_frame_indices};
+
+    if audio_data.len() > 1 {
+        anyhow::bail!("LFM3-Omni accepts one audio clip per prompt");
+    }
+
+    // Every placeholder inside exactly one span pair. The chat template already
+    // wraps, so this is normally a no-op; a raw prompt gains the pair here.
+    *prompt_tokens = omni_processor::wrap_media_tokens(
+        std::mem::take(prompt_tokens),
+        omni.vision_start_token_id(),
+        omni.vision_end_token_id(),
+        &[
+            omni.image_token_id(),
+            omni.video_token_id(),
+            omni.config.audio.audio_token_id,
+        ],
+    );
+
+    // Images first, then videos, exactly like the reference merge order.
+    let image_pixels = if images.is_empty() {
+        None
+    } else {
+        let decoded = decode_request_images(images)?;
+        let (pixel_values, grid_thw) = omni
+            .processor
+            .preprocess_images(&decoded)
+            .map_err(anyhow::Error::msg)?;
+        crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_image_tokens(
+            prompt_tokens,
+            omni.image_token_id(),
+            &grid_thw,
+            omni.spatial_merge_size(),
+        )?;
+        Some(crate::vision::lfm3_vl::Lfm3VlPixels {
+            pixel_values,
+            grid_thw,
+        })
+    };
+
+    let video_pixels = if videos.is_empty() {
+        None
+    } else {
+        if !video::ffmpeg_available() {
+            return Err(anyhow!(
+                "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
+                 on macOS or `apt install ffmpeg` on Linux) and retry."
+            ));
+        }
+        let vl_config = omni.processor.vl().video_config();
+        let limits = video::VideoLimits::from_env();
+        let min_frames = video_knobs
+            .min_frames
+            .unwrap_or(vl_config.min_frames)
+            .max(vl_config.min_frames);
+        let count_override = video_knobs.num_frames;
+        let mut sampled = Vec::with_capacity(videos.len());
+        for resolved in videos.iter() {
+            let target_fps = resolved.fps.unwrap_or(vl_config.fps);
+            let canonical = resolved.source.canonical_path().to_path_buf();
+            let sampler = |total: usize, source_fps: f64| {
+                let result = match count_override {
+                    Some(count) => Lfm3VlProcessor::sampled_indices_for_count(
+                        total,
+                        count,
+                        min_frames,
+                        vl_config.max_frames,
+                    ),
+                    None => sample_frame_indices(
+                        total,
+                        source_fps,
+                        target_fps,
+                        min_frames,
+                        vl_config.max_frames,
+                    ),
+                };
+                result.map_err(|message| video::VideoError::Extract {
+                    path: canonical.clone(),
+                    message,
+                })
+            };
+            let clip = video::load_video_source_frames_at_with_fps(
+                &resolved.source,
+                &limits,
+                None,
+                sampler,
+            )
+            .map_err(|error| {
+                anyhow!(
+                    "Failed to load LFM3-Omni video {:?}: {}",
+                    resolved.source.canonical_path(),
+                    error
+                )
+            })?;
+            sampled.push(clip);
+        }
+        let temporal_patch_size = omni.processor.temporal_patch_size();
+        let timing: Vec<(Vec<usize>, f64)> = sampled
+            .iter()
+            .map(|clip| (clip.frame_indices.clone(), clip.source_fps))
+            .collect();
+        let frame_groups: Vec<Vec<image::DynamicImage>> =
+            sampled.into_iter().map(|clip| clip.frames).collect();
+        let (pixel_values, video_grids) = omni
+            .processor
+            .preprocess_videos(&frame_groups)
+            .map_err(anyhow::Error::msg)?;
+        let seconds: Vec<Vec<f64>> = timing
+            .iter()
+            .map(|(indices, fps)| omni_processor::group_seconds(indices, *fps, temporal_patch_size))
+            .collect();
+        let encode_text = |text: &str| -> Result<Vec<i32>> {
+            let ids = tokenizer.encode(text, false).map_err(|error| {
+                anyhow!("Failed to tokenize LFM3-Omni video timestamp: {error}")
+            })?;
+            Ok(ids.into_iter().map(|id| id as i32).collect())
+        };
+        crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_video_tokens(
+            prompt_tokens,
+            omni.video_token_id(),
+            omni.vision_start_token_id(),
+            omni.vision_end_token_id(),
+            omni.spatial_merge_size(),
+            &video_grids,
+            &seconds,
+            encode_text,
+        )?;
+        Some(crate::vision::lfm3_vl::Lfm3VlPixels {
+            pixel_values,
+            grid_thw: video_grids,
+        })
+    };
+
+    // One audio clip: log-mel features plus the `<|audio|>` run.
+    let media = if audio_data.is_empty() {
+        crate::audio::lfm3_audio::SlotMedia::default()
+    } else {
+        let (samples, sample_rate) =
+            crate::audio::feature_extractor::load_wav_from_bytes(&audio_data[0])
+                .map_err(|error| anyhow!("WAV decode failed: {error}"))?;
+        let samples = crate::audio::whisper_mel::resample_to_16k(&samples, sample_rate);
+        let (features, lengths, max_frames) =
+            crate::audio::lfm3_audio::features::extract_features(&[samples]);
+        let counts: Vec<usize> = lengths
+            .iter()
+            .map(|&frames| crate::audio::lfm3_audio::features::num_encoder_tokens(frames))
+            .collect();
+        *prompt_tokens = crate::audio::lfm3_audio::prompt::expand_audio(
+            prompt_tokens,
+            omni.config.audio.audio_token_id,
+            &counts,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let features = mlxcel_core::from_slice_f32(
+            &features,
+            &[
+                1,
+                crate::audio::lfm3_audio::config::NUM_MEL_BINS as i32,
+                max_frames as i32,
+            ],
+        );
+        crate::audio::lfm3_audio::SlotMedia {
+            audio_features: Some(features),
+            feature_lengths: lengths,
+            audio_out_codes: None,
+        }
+    };
+
+    let input_ids = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
+    let embeddings = omni
+        .get_input_embeddings(
+            &input_ids,
+            image_pixels.as_ref(),
+            video_pixels.as_ref(),
+            &media,
+        )
+        .map_err(anyhow::Error::msg)?;
+    Ok(Some(embeddings))
+}
+
 /// Resolve `videos` into Gemma 4 Unified (encoder-free) video embeddings.
 ///
 /// Mirrors [`prepare_request_video_embeddings`]'s decode/ffmpeg handling and
@@ -3895,7 +4609,7 @@ fn prepare_gemma4_unified_video_embeddings(
     image_soft_tokens: Option<usize>,
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    let decoded_videos = gemma4_unified_server_decode_videos(videos, video_knobs)?;
+    let decoded_videos = decode_request_videos(videos, video_knobs)?;
     // Optional companion images (e.g. user passes both image_url and video_url).
     let processed_images =
         gemma4_unified_server_images(unified, prompt_tokens, images, image_soft_tokens)?;
@@ -3917,7 +4631,7 @@ fn prepare_gemma4_unified_video_embeddings(
 /// handle; on Unix that is fd-backed, so ffmpeg reads from the open file
 /// description the resolver already validated rather than re-opening the
 /// canonical path.
-fn gemma4_unified_server_decode_videos(
+fn decode_request_videos(
     videos: &[crate::server::media::ResolvedVideo],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Vec<Vec<image::DynamicImage>>> {
@@ -3946,7 +4660,7 @@ fn gemma4_unified_server_decode_videos(
     }
 
     tracing::info!(
-        "Gemma4 Unified video request: decoded {} video(s) ({} total frames after sampling)",
+        "Video request: decoded {} video(s) ({} total frames after sampling)",
         decoded_videos.len(),
         decoded_videos.iter().map(Vec::len).sum::<usize>()
     );
@@ -4034,7 +4748,7 @@ fn prepare_gemma4_unified_video_and_audio_embeddings(
     // combined path from being the cheaper way to buy that work.
     let audio_input = gemma4_unified_server_audio_features(unified, audio_data)?;
 
-    let decoded_videos = gemma4_unified_server_decode_videos(videos, video_knobs)?;
+    let decoded_videos = decode_request_videos(videos, video_knobs)?;
     let processed_images =
         gemma4_unified_server_images(unified, prompt_tokens, images, image_soft_tokens)?;
     let video_frames = gemma4_unified_server_video_frames(unified, prompt_tokens, &decoded_videos)?;

@@ -856,6 +856,24 @@ fn request_declares_media(request: &ChatCompletionRequest) -> bool {
         || !request.video_urls().is_empty()
 }
 
+/// Reject a request that explicitly sets `ignore_eos: true` (#3386).
+///
+/// The suppression is a token bias synthesized at scheduler admission from the
+/// model's end-of-generation ids, and neither the prefill frame nor the decode
+/// sampling mirror carries the flag, so the handoff would stop at EOS anyway.
+/// Reject instead of silently dropping a field the single-node routes honor,
+/// as the `logprobs` and `response_format` guards do. An absent field or an
+/// explicit `false` asks for nothing the handoff cannot reproduce.
+fn reject_request_ignore_eos(ignore_eos: Option<bool>, route: &str) -> Option<Response> {
+    (ignore_eos == Some(true)).then(|| {
+        ErrorResponse::new(
+            format!("the disaggregated router does not support ignore_eos on {route}"),
+            "invalid_request_error",
+        )
+        .into_response()
+    })
+}
+
 /// Core chat routing logic: tokenizes, sends to prefill, merges result.
 async fn route_chat(
     state: Arc<RouterState>,
@@ -902,6 +920,10 @@ async fn route_chat(
             "invalid_request_error",
         )
         .into_response());
+    }
+    if let Some(resp) = reject_request_ignore_eos(request.params.ignore_eos, "/v1/chat/completions")
+    {
+        return Ok(resp);
     }
 
     let effective_max_tokens = crate::server::request_options::resolve_server_max_tokens_with_live(
@@ -969,7 +991,7 @@ async fn route_chat(
         &request,
         live.chat_template_kwargs.as_ref(),
         false,
-        false,
+        super::chat_request::HistoryBoundaryRender::Off,
         !state.config.no_prefill_assistant,
         &thinking_markers,
         // The disaggregated router rejects every declared media input before
@@ -1003,12 +1025,15 @@ async fn route_chat(
     // bodies, so the request is refused instead of served with a prompt whose
     // structure the caller could influence. DeepSeek-VL2 also lands here: it
     // encodes each turn separately, and the joined string would re-tokenize
-    // differently at the turn boundaries.
+    // differently at the turn boundaries. A Qwen4 request whose message text
+    // spells a control token lands here for the same reason (issue #3767):
+    // its ids come from the data-segment encoder, and the flat string would
+    // re-tokenize that text as the control token.
     if prepared.prompt_token_ids.is_some() {
         anyhow::bail!(
             "the disaggregated router does not support native chat formats (Kimi K3, \
-             DeepSeek-VL2): their pre-rendered prompt token ids cannot be carried to a remote \
-             worker"
+             DeepSeek-VL2) or a Qwen4 request whose message text spells a control token: their \
+             pre-rendered prompt token ids cannot be carried to a remote worker"
         );
     }
 
@@ -1445,6 +1470,9 @@ async fn route_completion(
             "invalid_request_error",
         )
         .into_response());
+    }
+    if let Some(resp) = reject_request_ignore_eos(request.params.ignore_eos, "/v1/completions") {
+        return Ok(resp);
     }
 
     let raw_budget = crate::server::thinking_budget::pick_budget_alias(

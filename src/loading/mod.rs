@@ -32,7 +32,7 @@ use crate::LoadedModel;
 use crate::distributed::{
     ShardConfig, TensorParallelErnie45Model, TensorParallelGemma3Model, TensorParallelGemma4Model,
     TensorParallelHunyuanV1DenseModel, TensorParallelLlamaModel, TensorParallelQwen3Model,
-    TensorParallelQwen35Model, validate_supported_runtime,
+    TensorParallelQwen3MoeModel, TensorParallelQwen35Model, validate_supported_runtime,
 };
 use crate::lora;
 use crate::model_metadata::{
@@ -98,6 +98,15 @@ pub(crate) use self::vlm::load_qwen3_vl;
 // LiquidAI d1 decisions (`src/decision/d1.rs`) run on the LFM2-VL stack
 // unchanged and only replace the head with an answer-slot readout.
 pub(crate) use self::vlm::load_lfm2_vl;
+pub(crate) use self::vlm::load_lfm3_omni;
+pub(crate) use self::vlm::load_lfm3_omni_decision;
+pub(crate) use self::vlm::load_lfm3_vl;
+pub(crate) use self::vlm::load_lfm3_vl_decision;
+// The LFM3-Omni model composes the LFM3-VL sanitize chain and d1 guard, and
+// its own loader reuses them (issue #3216).
+pub(crate) use self::vlm::{
+    is_lfm3_d1_config, sanitize_lfm3_vl_weights, validate_lfm3_vl_quantization,
+};
 // Clef decisions (`src/decision/clef.rs`) run on the Qwen3.5 VLM stack
 // unchanged and only add a joint schema head over its post-norm hidden.
 pub(crate) use self::vlm::load_qwen3_5_vlm;
@@ -417,6 +426,7 @@ fn try_load_vlm_model_from_dir(
         ModelType::Gemma3VLM => Some(load_gemma3_vlm(model_path)?),
         ModelType::Gemma4VLM => Some(load_gemma4_vlm(model_path)?),
         ModelType::Gemma4Unified => Some(load_gemma4_unified(model_path)?),
+        ModelType::LlavaOnevisionVLM => Some(load_llava_onevision_vlm(model_path)?),
         ModelType::LlavaVLM => Some(load_llava_vlm(model_path)?),
         ModelType::GraniteVisionVLM => Some(load_granite_vision_vlm(model_path)?),
         ModelType::Granite4VisionVLM => Some(load_granite4_vision_vlm(model_path)?),
@@ -425,6 +435,7 @@ fn try_load_vlm_model_from_dir(
         ModelType::DeepSeekOcr2VLM => Some(load_deepseekocr_2_vlm(model_path)?),
         ModelType::UnlimitedOcrVLM => Some(load_unlimited_ocr_vlm(model_path)?),
         ModelType::DeepSeekVL2 => Some(load_deepseek_vl2_vlm(model_path)?),
+        ModelType::DeepSeekV41VLM => Some(load_deepseek_v41_vlm(model_path)?),
         ModelType::FastVLM => Some(load_fastvlm_vlm(model_path)?),
         ModelType::Ernie45MoeVLM => Some(load_ernie4_5_moe_vlm(model_path)?),
         ModelType::HunyuanVLM => Some(load_hunyuan_vlm(model_path)?),
@@ -453,7 +464,7 @@ fn try_load_vlm_model_from_dir(
         ModelType::Glm4vMoe => Some(load_glm4v_moe(model_path)?),
         ModelType::GlmOcr => Some(load_glm_ocr(model_path)?),
         ModelType::MiniCPMOVLM => Some(load_minicpmo_vlm(model_path)?),
-        ModelType::MiniCPMV46VLM | ModelType::MiniCPMOcrVLM => {
+        ModelType::MiniCPMV46VLM | ModelType::MiniCPMV47VLM | ModelType::MiniCPMOcrVLM => {
             Some(load_minicpmv4_6_vlm(model_path)?)
         }
         ModelType::Moondream3VLM => Some(load_moondream3_vlm(model_path)?),
@@ -474,7 +485,9 @@ fn try_load_vlm_model_from_dir(
         ModelType::MiMoV2VLM => Some(load_mimo_v2_vlm(model_path)?),
         ModelType::NemotronHNanoOmniVLM => Some(load_nemotron_h_nano_omni_vlm(model_path)?),
         ModelType::YoutuVLM => Some(load_youtu_vl_vlm(model_path)?),
-        ModelType::InternVLChatVLM => Some(load_internvl_vlm(model_path)?),
+        ModelType::InternVLChatVLM | ModelType::InternVLHfVLM => {
+            Some(load_internvl_vlm(model_path)?)
+        }
         ModelType::KimiVL | ModelType::KimiK25 => Some(load_kimi_vl_vlm(model_path)?),
         ModelType::KimiK3VLM => Some(load_kimi_k3_vlm(model_path)?),
         ModelType::LlmJpVLM => Some(load_llmjp_vl(model_path)?),
@@ -484,6 +497,8 @@ fn try_load_vlm_model_from_dir(
         ModelType::SmolVLM => Some(load_smolvlm_vlm(model_path)?),
         ModelType::Idefics2 => Some(load_idefics2_vlm(model_path)?),
         ModelType::Lfm2VL => Some(load_lfm2_vl(model_path)?),
+        ModelType::Lfm3VL => Some(load_lfm3_vl(model_path)?),
+        ModelType::Lfm3Omni => Some(load_lfm3_omni(model_path)?),
         ModelType::Plamo2VLM => Some(load_plamo2_vl(model_path)?),
         _ => None,
     })
@@ -1047,6 +1062,9 @@ pub fn load_model_with_tensor_parallel(
         ),
         ModelType::Qwen3 => LoadedModel::TensorParallelQwen3(
             TensorParallelQwen3Model::from_model_dir(model_path, shard_config.clone())?,
+        ),
+        ModelType::Qwen3Moe => LoadedModel::TensorParallelQwen3Moe(
+            TensorParallelQwen3MoeModel::from_model_dir(model_path, shard_config.clone())?,
         ),
         ModelType::Qwen35 | ModelType::Qwen35VLM => LoadedModel::TensorParallelQwen35(
             TensorParallelQwen35Model::from_model_dir(model_path, shard_config.clone())?,

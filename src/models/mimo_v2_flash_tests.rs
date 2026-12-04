@@ -80,7 +80,7 @@ fn published_args() -> ModelArgs {
 
 /// A shrunk MiMo v2 Flash: 4 layers alternating full/sliding/sliding/full,
 /// 4 query heads of 8, a separate V width of 4, and 4 routed experts.
-fn tiny_args() -> ModelArgs {
+pub(crate) fn tiny_args() -> ModelArgs {
     ModelArgs {
         hidden_size: 32,
         num_hidden_layers: 4,
@@ -226,7 +226,7 @@ fn synthetic_weights(args: &ModelArgs) -> WeightMap {
 
 /// Replace every synthetic tensor with seeded noise so a forward pass exercises
 /// real arithmetic rather than zeros.
-fn filled_weights(args: &ModelArgs) -> WeightMap {
+pub(crate) fn filled_weights(args: &ModelArgs) -> WeightMap {
     let mut weights = synthetic_weights(args);
     let mut keys: Vec<String> = weights.keys().cloned().collect();
     // Sorted: `WeightMap` is a `HashMap`, and its iteration order is randomized
@@ -451,6 +451,7 @@ fn sorted_pairs(indices: &MlxArray, weights: &MlxArray) -> Vec<(i32, f32)> {
 
 #[test]
 fn routing_selects_on_biased_scores_but_weights_from_unbiased_ones() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     // sigmoid-like scores; the bias promotes expert 2 above both 1 and 0.
     let scores = mlxcel_core::from_slice_f32(&[0.9, 0.8, 0.7, 0.6], &[1, 4]);
@@ -469,6 +470,7 @@ fn routing_selects_on_biased_scores_but_weights_from_unbiased_ones() {
 
 #[test]
 fn routing_normalization_and_scaling_are_independent_switches() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let scores = mlxcel_core::from_slice_f32(&[0.9, 0.8, 0.7, 0.6], &[1, 4]);
 
@@ -501,6 +503,7 @@ fn the_correction_bias_is_loaded_in_float32() {
 
 #[test]
 fn a_missing_correction_bias_defaults_to_zeros() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let mut weights = WeightMap::new();
     let experts = args.num_routed_experts() as i32;
@@ -522,6 +525,7 @@ fn a_missing_correction_bias_defaults_to_zeros() {
 
 #[test]
 fn a_synthetic_model_builds_and_produces_finite_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let model = MiMoV2FlashModel::from_weights(&filled_weights(&args), &args)
         .expect("the tiny model builds");
@@ -566,6 +570,7 @@ fn the_qk_and_v_head_widths_stay_separate() {
 
 #[test]
 fn the_prefill_is_causal_even_though_generation_passes_no_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = filled_weights(&args);
     let model = MiMoV2FlashModel::from_weights(&weights, &args).expect("builds");
@@ -592,6 +597,7 @@ fn the_prefill_is_causal_even_though_generation_passes_no_mask() {
 
 #[test]
 fn attention_value_scale_reaches_the_forward_pass() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = filled_weights(&args);
 
@@ -692,7 +698,7 @@ fn the_prefill_projects_only_the_sampled_row() {
     assert_row(&row, last, "forward_last_logits");
 
     let seq = SequenceId::from_raw(307_010);
-    let model = make();
+    let model = crate::models::pooled_model::Pooled::new(make());
     let mut caches = LanguageModel::make_caches(&model);
     LanguageModel::prepare_sequence_state(&model, seq);
     let row = LanguageModel::forward_last_logits_with_sequence_id(
@@ -707,7 +713,7 @@ fn the_prefill_projects_only_the_sampled_row() {
     LanguageModel::release_sequence_state_by_id(&model, seq);
 
     // A chunked prefill under one sequence id continues the same caches.
-    let model = make();
+    let model = crate::models::pooled_model::Pooled::new(make());
     let mut caches = LanguageModel::make_caches(&model);
     LanguageModel::prepare_sequence_state(&model, seq);
     let head = LanguageModel::forward_last_logits_with_sequence_id(

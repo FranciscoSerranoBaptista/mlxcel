@@ -42,6 +42,7 @@ pub(crate) mod weights;
 
 // VLM model implementations
 pub mod cohere_compass;
+pub mod deepseek_v41_vl;
 pub mod deepseek_vl2;
 pub mod deepseekocr;
 pub mod deepseekocr_2;
@@ -79,6 +80,8 @@ mod last_row_logits_vlm2_tests;
 #[cfg(test)]
 mod last_row_logits_vlm_tests;
 pub mod lfm2_vl;
+pub mod lfm3_vl;
+pub mod llava_onevision;
 pub mod llmjp_vl;
 #[cfg(test)]
 pub(crate) mod llmjp_vl_test_support;
@@ -89,6 +92,7 @@ pub mod mage_vl_config;
 pub mod mimo_v2_vl;
 mod minicpmo_vl;
 pub mod minicpmv4_6_vl;
+pub(crate) mod minicpmv4_7_rope;
 pub mod minimax_m3_vl;
 pub mod mllama_image_state;
 pub mod mllama_vl;
@@ -118,6 +122,8 @@ mod qwen_vl_batched_decode_tests;
 pub mod smolvlm;
 pub mod step3p7;
 pub mod unlimited_ocr;
+pub(crate) mod unlimited_ocr_dash;
+pub(crate) mod unlimited_ocr_dash_attention;
 #[cfg(test)]
 pub(crate) mod vlm_family_batched_decode_tests;
 #[cfg(test)]
@@ -126,6 +132,7 @@ pub mod youtu_vl;
 
 // Re-export VLM model types
 pub use cohere_compass::CohereCompassModel;
+pub use deepseek_v41_vl::DeepSeekV41VlModel;
 pub use deepseek_vl2::DeepSeekVl2VlModel;
 pub use deepseekocr::DeepSeekOcrVlModel;
 pub use deepseekocr_2::DeepSeekOcr2VlModel;
@@ -152,6 +159,8 @@ pub use jina_vlm::JinaVlmModel;
 pub use kimi_k3_vl::{KimiK3Projector, KimiK3VLModel};
 pub use kimi_vl::{KimiVLModel, KimiVLMultiModalProjector};
 pub use lfm2_vl::Lfm2VlModel;
+pub use lfm3_vl::Lfm3VlModel;
+pub use llava_onevision::LlavaOnevisionVLModel;
 pub use llmjp_vl::LlmJpVlModel;
 pub use llmjp_vl_text::LlmJpTextModel;
 pub use locateanything::{LocateAnythingConnector, LocateAnythingVLM};
@@ -558,6 +567,10 @@ impl LanguageModel for VisionLanguageModel {
         self.text_model.layer_state_kinds()
     }
 
+    fn supports_paged_sliding_state(&self) -> bool {
+        self.text_model.supports_paged_sliding_state()
+    }
+
     fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
         self.text_model.make_layer_state()
     }
@@ -566,12 +579,41 @@ impl LanguageModel for VisionLanguageModel {
         self.text_model.layer_state_snapshot_spec()
     }
 
+    fn layer_state_paged_lengths(&self, layers: &[mlxcel_core::cache::LayerState]) -> Vec<usize> {
+        self.text_model.layer_state_paged_lengths(layers)
+    }
+
     fn forward_layer_state(
         &self,
         request: &mlxcel_core::cache::LayerStateForward<'_>,
         rows: &mut [&mut [mlxcel_core::cache::LayerState]],
     ) -> Result<UniquePtr<MlxArray>, String> {
         self.text_model.forward_layer_state(request, rows)
+    }
+
+    fn can_snapshot_sequence(&self, seq_id: mlxcel_core::cache::SequenceId) -> bool {
+        self.text_model.can_snapshot_sequence(seq_id)
+    }
+
+    fn on_layer_state_restored(&self, seq_id: mlxcel_core::cache::SequenceId) {
+        self.text_model.on_layer_state_restored(seq_id)
+    }
+
+    fn rewind_layer_state(
+        &self,
+        seq_id: mlxcel_core::cache::SequenceId,
+        layers: &mut [mlxcel_core::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.text_model.rewind_layer_state(seq_id, layers, n)
+    }
+
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [mlxcel_core::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.text_model.rewind_layer_state_decode_appends(layers, n)
     }
 
     fn supports_padded_prefill(&self) -> bool {

@@ -329,6 +329,26 @@ impl LanguageModel for Lfm2VlModel {
         self.text_model.sequence_state_layout()
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<mlxcel_core::cache::LayerStateKind>> {
+        self.text_model.layer_state_kinds()
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        self.text_model.make_layer_state()
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
+        self.text_model.layer_state_snapshot_spec()
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &mlxcel_core::cache::LayerStateForward<'_>,
+        rows: &mut [&mut [mlxcel_core::cache::LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        self.text_model.forward_layer_state(request, rows)
+    }
+
     fn sync_sequence_storage(
         &self,
         seq_id: SequenceId,
@@ -465,9 +485,13 @@ mod tests {
     use crate::vision::feature_cache::ModelVisionCaches;
     use crate::vision::processors::lfm2_vl::Lfm2VlTilingPolicy;
 
+    fn pooled_synthetic_lfm2_vl() -> crate::models::pooled_model::Pooled<Lfm2VlModel> {
+        crate::models::pooled_model::Pooled::new(build_synthetic_lfm2_vl())
+    }
+
     crate::models::last_row_logits_harness::last_row_case!(
         lfm2_vl_last_row_logits,
-        build_synthetic_lfm2_vl,
+        pooled_synthetic_lfm2_vl,
         embeddings
     );
 
@@ -605,17 +629,18 @@ mod tests {
     #[test]
     fn lfm2_vl_delegates_native_batching_contract_to_text_tower() {
         let _guard = crate::models::embedding_test_support::mlx_test_guard();
-        let model = build_synthetic_lfm2_vl();
-        let reference = build_synthetic_lfm2_vl();
-        assert!(model.supports_batching());
+        let raw = build_synthetic_lfm2_vl();
+        assert!(raw.supports_batching());
         assert_eq!(
-            model.batched_decode_kind(),
-            model.text_model.batched_decode_kind()
+            raw.batched_decode_kind(),
+            raw.text_model.batched_decode_kind()
         );
         assert_eq!(
-            model.sequence_state_layout(),
-            model.text_model.sequence_state_layout()
+            raw.sequence_state_layout(),
+            raw.text_model.sequence_state_layout()
         );
+        let model = crate::models::pooled_model::Pooled::new(raw);
+        let reference = pooled_synthetic_lfm2_vl();
 
         let ids = [SequenceId::from_raw(257_301), SequenceId::from_raw(257_302)];
         for id in ids {
@@ -660,6 +685,7 @@ mod tests {
 
     #[test]
     fn cache_miss_populates_cache_and_matches_uncached_embeddings() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = build_synthetic_lfm2_vl();
         // One 2x2 patch grid -> ceil(2/2)*ceil(2/2) = 1 compressed image token.
         let layouts = vec![Lfm2VlImageLayout {
@@ -706,6 +732,7 @@ mod tests {
 
     #[test]
     fn partial_multi_image_cache_hit_reuses_first_image_and_encodes_second() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = build_synthetic_lfm2_vl();
         // Two images, each a 2x2 patch grid (1 compressed token each).
         let layouts = vec![
@@ -763,6 +790,7 @@ mod tests {
 
     #[test]
     fn multi_view_tiled_layout_caches_concatenated_views_and_advances_offset() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = build_synthetic_lfm2_vl();
         // Image 0 has two 2x2 views (2 compressed tokens total); image 1 has one
         // 2x2 view (1 compressed token).
@@ -815,6 +843,7 @@ mod tests {
 
     #[test]
     fn mismatched_cached_row_count_is_ignored_and_overwritten() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = build_synthetic_lfm2_vl();
         let layouts = vec![Lfm2VlImageLayout {
             views: vec![(2, 2)],
@@ -853,6 +882,7 @@ mod tests {
 
     #[test]
     fn vlm_runtime_derives_distinct_per_image_hash_keys_for_lfm2_vl() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let loaded = LoadedModel::Lfm2VL(build_synthetic_lfm2_vl());
         let caches = ModelVisionCaches::new(8);
 

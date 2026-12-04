@@ -420,6 +420,7 @@ fn zero_chunk_size_is_rejected() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn chunked_ssd_matches_full_step_with_prior_state_and_partial_tail() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
 
     const SEQ_LEN: i32 = 5;
@@ -552,6 +553,7 @@ fn recurrence_oracle(
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn chunked_ssd_matches_direct_recurrence_for_multigroup_f16_and_bf16() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::utils::array_to_vec_f32;
 
     let _runtime = crate::initialize_runtime();
@@ -782,6 +784,7 @@ fn post_init_explicit_time_step_limit_is_preserved() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn nemotron_h_conv_state_shape_plateaus_after_50_steps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::utils::slice_axis;
 
     let batch = 1i32;
@@ -1834,7 +1837,7 @@ pub(crate) fn batching_model() -> super::NemotronHModel {
 fn nemotron_h_model_owned_batched_multistep() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths(
-        batching_model,
+        || crate::models::pooled_model::Pooled::new(batching_model()),
         &[0, 3],
     );
 }
@@ -1844,8 +1847,11 @@ fn nemotron_h_fresh_and_mixed_recurrent_states_match_solo_rows() {
     use mlxcel_core::generate::LanguageModel;
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mixed in [false, true] {
-        let batched = batching_model();
-        let solo = [batching_model(), batching_model()];
+        let batched = crate::models::pooled_model::Pooled::new(batching_model());
+        let solo = [
+            crate::models::pooled_model::Pooled::new(batching_model()),
+            crate::models::pooled_model::Pooled::new(batching_model()),
+        ];
         let ids = [SequenceId::from_raw(1001), SequenceId::from_raw(1002)];
         let mut caches: Vec<_> = ids
             .iter()

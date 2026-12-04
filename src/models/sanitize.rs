@@ -1408,7 +1408,7 @@ pub(crate) fn sanitize_modelopt_nvfp4_weights(
     compressed_tensors_nvfp4_to_modelopt_triplets(weights)?;
     normalize_nvfp4_keys(weights);
     repack_nvfp4_weights_to_quantized(weights, config)?;
-    crate::models::modelopt_mixed_precision::repack_mixed_precision_mxfp8_layers(weights, config)
+    crate::models::modelopt_mixed_precision::repack_mixed_precision_layers(weights, config)
 }
 
 /// The `format` a compressed-tensors (llm-compressor) checkpoint declares for
@@ -1528,8 +1528,9 @@ fn compressed_tensors_nvfp4_as_modelopt(quantization_config: &Value) -> Option<V
 /// also reads (`{"producer": {"name": "modelopt"}, "quantization":
 /// {"quant_algo": "NVFP4", "group_size": 16}}`). The second shape is rewritten
 /// into the first so [`crate::models::gemma4::is_modelopt_nvfp4`] stays the one
-/// detector. A compressed-tensors `nvfp4-pack-quantized` declaration in
-/// `config.json` is rewritten the same way
+/// detector, with its `quantized_layers` map carried through when the export is
+/// a `MIXED_PRECISION` one. A compressed-tensors `nvfp4-pack-quantized`
+/// declaration in `config.json` is rewritten the same way
 /// ([`compressed_tensors_nvfp4_as_modelopt`]): it is the same weight format
 /// under other tensor names.
 fn modelopt_quantization_config(
@@ -1569,21 +1570,30 @@ fn modelopt_quantization_config(
         .get("group_size")
         .and_then(Value::as_i64)
         .unwrap_or(16);
-    Some(serde_json::json!({
+    let mut declaration = serde_json::json!({
         "quant_method": "modelopt",
         "quant_algo": settings.get("quant_algo").cloned().unwrap_or(Value::Null),
         "config_groups": {
             "group_0": {"weights": {"num_bits": 4, "type": "float", "group_size": group_size}}
         },
-    }))
+    });
+    // ModelOpt writes the per-layer formats of a `MIXED_PRECISION` export only
+    // here. Carry the map through so the mixed-precision detector and the
+    // FP8/MXFP8 pre-pass see the same declaration the file does; without it, a
+    // mixed checkpoint reads as a plain NVFP4 one and repacks nothing.
+    if let Some(layers) = settings.get("quantized_layers") {
+        declaration["quantized_layers"] = layers.clone();
+    }
+    Some(declaration)
 }
 
 /// Whether a non-Gemma text checkpoint is a ModelOpt NVFP4 export, or a
 /// compressed-tensors NVFP4 one, whose triplets its loader must repack (issue
 /// #2351).
 ///
-/// Used by: [`load_text_weights`], and the Qwen3.5 VLM loader's
-/// `split_qwen3_5_vlm_weights`
+/// Used by: [`load_text_weights`], the Qwen3.5 VLM loader's
+/// `split_qwen3_5_vlm_weights`, and Ricursive's loader, which refuses the
+/// export by name
 pub(crate) fn is_modelopt_nvfp4_text_checkpoint(
     config: Option<&Value>,
     model_dir: &std::path::Path,
@@ -2372,8 +2382,9 @@ pub fn load_and_sanitize_weights<P: AsRef<std::path::Path>>(
 /// active-pipeline lookup is compiled out entirely).
 ///
 /// Used by: text model `load()` (all 60+ entry points in src/models/),
-/// stage_executor pipeline (deepseek_v3, glm4, glm_moe_dsa, llama,
-/// llama4, mistral, mixtral, qwen3), tensor_parallel llama_runtime
+/// stage_executor pipeline (deepseek_v3, deepseek_v32, glm4, glm_moe_dsa,
+/// llama (also the qwen2 stage), llama4, mistral, mixtral, qwen3,
+/// qwen3_moe), tensor_parallel llama_runtime
 pub fn load_text_weights<P: AsRef<std::path::Path>>(
     model_dir: P,
     transform: Option<&dyn mlxcel_core::weights::WeightTransform>,
@@ -2514,6 +2525,29 @@ pub fn load_text_weights<P: AsRef<std::path::Path>>(
     if let Some(transform) = resolved_transform {
         let cfg = parsed_config.clone().unwrap_or(Value::Null);
         transform.apply(&mut weights, &cfg)?;
+    }
+
+    // Protect the router and decay parameters before the general bf16-to-f16
+    // conversion. A direct bf16-to-f32 cast also preserves large exponents.
+    if parsed_config
+        .as_ref()
+        .and_then(|c| c["model_type"].as_str())
+        == Some("omoikane")
+    {
+        for (name, tensor) in &mut weights {
+            if [
+                ".mlp.gate.weight",
+                ".e_score_correction_bias",
+                ".A_log",
+                ".dt_bias",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+                && mlxcel_core::array_dtype(tensor) == mlxcel_core::dtype::BFLOAT16
+            {
+                *tensor = mlxcel_core::astype(tensor, mlxcel_core::dtype::FLOAT32);
+            }
+        }
     }
 
     // Convert bf16 → f16 on all Apple Silicon for performance. No Apple GPU has
@@ -2673,6 +2707,14 @@ fn is_talkie_config(config: &Value) -> bool {
     config.get("model_type").and_then(Value::as_str) == Some("talkie")
 }
 
+/// Whether `config` describes a Ricursive (Ripple) checkpoint
+/// (`model_type: ricursive`).
+///
+/// Used by: [`bf16_to_f16_at_load`].
+fn is_ricursive_config(config: &Value) -> bool {
+    config.get("model_type").and_then(Value::as_str) == Some("ricursive")
+}
+
 /// Whether `config` describes an Inkling checkpoint: the HMLP-wrapped
 /// `inkling_mm_model`, the standalone `inkling` text model, or a config whose
 /// `text_config` is `inkling_text`. `inkling2` is a different family.
@@ -2760,6 +2802,13 @@ pub fn bf16_to_f16_at_load(is_quantized: bool, config: Option<&Value>) -> bool {
     // 1.46e5 and its MLP output 3.36e5 before the 0.024 `mlp_gain`, measured
     // with mlx-lm on bf16. An f16 load overflows those to inf.
     if config.is_some_and(is_talkie_config) {
+        return false;
+    }
+    // Ricursive (Ripple, issue #3224) stays in its checkpoint dtype. mlx-vlm
+    // runs it in bf16, and its `value_res_lambda` scalars must stay f32 or
+    // bf16: an f16 cast made the loader refuse every layer. The residual
+    // stream also carries the 71.55 `embed_scale` through 80 layers.
+    if config.is_some_and(is_ricursive_config) {
         return false;
     }
     if pre_ampere_cuda() {
@@ -3204,6 +3253,51 @@ mod tests {
         assert!(!bf16_to_f16_at_load(true, Some(&talkie)));
     }
 
+    /// Ricursive keeps its checkpoint dtype (issue #3224) on every arm that
+    /// would otherwise cast: Apple Silicon for unquantized checkpoints, and
+    /// on CUDA the `MLXCEL_CUDA_F16_NORMALIZE` opt-in (pre-Ampere parts also
+    /// cast quantized ones). The opt-in is set here so the CUDA arm is
+    /// exercised on Ampere and later too.
+    #[test]
+    fn ricursive_configs_keep_checkpoint_dtype() {
+        let _guard = crate::test_support::env_lock::env_lock();
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["MLXCEL_CUDA_F16_NORMALIZE", "MLXCEL_KEEP_BF16"]
+                .into_iter()
+                .map(|name| (name, std::env::var_os(name)))
+                .collect();
+        // SAFETY: tests are serialized through `env_lock`.
+        unsafe {
+            std::env::set_var("MLXCEL_CUDA_F16_NORMALIZE", "1");
+            std::env::remove_var("MLXCEL_KEEP_BF16");
+        }
+        let ripple = serde_json::json!({
+            "model_type": "ricursive",
+            "architectures": ["RicursiveForCausalLM"]
+        });
+        let quantized = serde_json::json!({
+            "model_type": "ricursive",
+            "quantization": {"group_size": 64, "bits": 4}
+        });
+        let unquantized = !bf16_to_f16_at_load(false, Some(&ripple));
+        let packed = !bf16_to_f16_at_load(true, Some(&quantized));
+        // SAFETY: tests are serialized through `env_lock`.
+        unsafe {
+            for (name, value) in saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        assert!(is_ricursive_config(&ripple));
+        assert!(!is_ricursive_config(
+            &serde_json::json!({"model_type": "exaone4"})
+        ));
+        assert!(unquantized, "an unquantized Ripple checkpoint was cast");
+        assert!(packed, "a quantized Ripple checkpoint was cast");
+    }
+
     #[test]
     fn gemma4_group_size_reads_modelopt_config_groups() {
         let config = serde_json::json!({
@@ -3528,6 +3622,7 @@ mod tests {
 
     #[test]
     fn conversion_route_converts_a_modelopt_triplet_to_affine() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let prefix = "model.layers.0.mlp.up_proj";
         let mut weights = modelopt_triplet(prefix, &[1.0], true);
         repack_nvfp4_weights_with_route(&mut weights, None, &conversion_route()).unwrap();
@@ -3548,6 +3643,7 @@ mod tests {
 
     #[test]
     fn conversion_route_fails_the_load_for_an_unconvertible_layer() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let prefix = "model.layers.1.mlp.down_proj";
         let mut bad_scale2 = modelopt_triplet(prefix, &[1.0, 1.0], true);
         let err = repack_nvfp4_weights_with_route(&mut bad_scale2, None, &conversion_route())
@@ -3859,6 +3955,7 @@ mod tests {
     /// block-scale plus one FP4 rounding step. Documents that tolerance.
     #[test]
     fn nvfp4_direct_transcode_is_exact_and_bounds_dense_drift() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let out_dim = 2usize;
         let in_dim = 16usize; // one group_size=16 block per row
         let packed_dim = in_dim / 2; // 8 U8 bytes per row

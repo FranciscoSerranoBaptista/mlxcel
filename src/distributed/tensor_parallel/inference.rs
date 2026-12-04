@@ -171,7 +171,8 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // this variant; this arm only keeps the dispatch table total.
         ModelType::IQuestLoopCoder => "iquestloopcoder",
         ModelType::Llama4 | ModelType::Llama4VLM => "llama4",
-        ModelType::Qwen2 | ModelType::Qwen2VL | ModelType::Qwen25VL | ModelType::FastVLM => "qwen2",
+        ModelType::Gear => "gear",
+        ModelType::Qwen2 | ModelType::Qwen2VL | ModelType::Qwen25VL | ModelType::LlavaOnevisionVLM | ModelType::FastVLM => "qwen2",
         ModelType::Qwen3 | ModelType::Qwen3VL => "qwen3",
         ModelType::Qwen3Moe | ModelType::Qwen3VLMoe | ModelType::Qwen3OmniMoe => "qwen3_moe",
         // Not shardable by the generic transformer plan: the Compass decoder
@@ -222,6 +223,9 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // Hy4 is not TP-enabled; this arm keeps the dispatch table total.
         ModelType::HyV4 => "hy_v4",
         ModelType::DeepSeekV4 => "deepseek_v4",
+        // V4.1 is not TP-enabled; this arm keeps the dispatch table total.
+        ModelType::DeepSeekV41 => "deepseek_v41",
+        ModelType::DeepSeekV41VLM => "deepseek_v41",
         ModelType::Xing40 => "xing4_0",
         ModelType::Dots1 => "dots1",
         ModelType::Cohere => "cohere",
@@ -272,6 +276,15 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // carry a recurrent state rather than a KV cache, which the generic
         // transformer plan has no shard rule for at all.
         ModelType::BailingMoeLinear => "bailing_moe_linear",
+        // Same refusal as `BailingMoeLinear`, plus the MLA layers' `kv_b_proj`
+        // split and the model-owned per-sequence state, neither of which the
+        // generic shard rules name.
+        ModelType::BailingHybrid => "bailing_hybrid",
+        // Same refusal as `BailingHybrid`: the KDA layers carry a recurrent
+        // state and the MLA layers a split `kv_b_proj`. The config shares its
+        // `model_type` string.
+        ModelType::BailingMoeV3 => "bailing_hybrid",
+        ModelType::Omoikane => "omoikane",
         // Not shardable by the generic transformer plan: the experts live
         // under `mlp.experts` and the sliding layers carry a rotating cache,
         // neither of which the shard rules name. This arm only keeps the
@@ -297,6 +310,13 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::Apertus => "apertus",
         ModelType::SeedOss => "seed_oss",
         ModelType::Granite => "granite",
+        // Not shardable by the generic transformer plan: the experts live
+        // under `block_sparse_moe.switch_mlp` with a Granite router, neither
+        // of which the shard rules name. This arm only keeps the dispatch
+        // table total; the refusal comes from `validate_supported_runtime`,
+        // whose `runtime_kind_for` match has no `ModelType::GraniteMoe` arm and
+        // so returns `None`.
+        ModelType::GraniteMoe => "granitemoe",
         ModelType::BitNet => "bitnet",
         ModelType::ExaOne => "exaone",
         ModelType::ExaOne4 => "exaone4",
@@ -305,6 +325,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::Olmo => "olmo",
         ModelType::Olmo2 => "olmo2",
         ModelType::Olmo3 => "olmo3",
+        ModelType::OlmoHybrid => "olmo_hybrid",
         // OpenELM is not TP-enabled and this arm only keeps the dispatch table
         // total; the refusal comes from `validate_supported_runtime`, whose
         // `runtime_kind_for` match has no `ModelType::OpenElm` arm. Layer-wise
@@ -399,6 +420,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::Flint => "flint",
         ModelType::Laguna => "laguna",
         ModelType::Limite => "limite",
+        ModelType::Ricursive => "ricursive",
         ModelType::MiniCPM | ModelType::MiniCPMOVLM => "minicpm",
         ModelType::MiniCPM3 => "minicpm3",
         ModelType::StableLM => "stablelm",
@@ -412,6 +434,11 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::FalconH1 => "falcon_h1",
         ModelType::Lfm2 => "lfm2",
         ModelType::Lfm3 => "lfm3",
+        // LFM3-VL's text backbone is LFM3; TP is refused for VLM-kind models
+        // earlier, this keeps the dispatch table total.
+        ModelType::Lfm3VL => "lfm3",
+        ModelType::Lfm3Audio => "lfm3_audio",
+        ModelType::Lfm3Omni => "lfm3_omni",
         ModelType::Lfm2Moe => "lfm2_moe",
         // LFM2-VL's text backbone is LFM2; TP is refused for VLM-kind models
         // earlier, this keeps the dispatch table total.
@@ -468,6 +495,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // supported for VLM-kind models (the loader refuses it earlier);
         // this keeps the planner dispatch table from panicking.
         | ModelType::InternVLChatVLM
+        | ModelType::InternVLHfVLM
         // LocateAnything's text backbone is Qwen2 (llama family). TP is refused
         // for VLM-kind models earlier; this keeps the dispatch table total.
         | ModelType::LocateAnythingVLM
@@ -525,6 +553,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // MiniCPM-V 4.6 uses Qwen3.5 backbone; TP is not supported for VLM-kind
         // models and the loader refuses TP routing earlier. Return placeholder.
         ModelType::MiniCPMV46VLM => "minicpmv4_6",
+        ModelType::MiniCPMV47VLM => "minicpmv4_7",
         ModelType::MiniCPMOcrVLM => "minicpm_ocr",
         // DiffusionGemma is not supported by tensor-parallel inference (the
         // planner's supported-architecture validation rejects this string
@@ -563,6 +592,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         | ModelType::Gemma3Embedding
         | ModelType::EmbeddingGemma2
         | ModelType::Qwen3Embedding
+        | ModelType::MistralContrastive
         | ModelType::Qwen3VLEmbedding
         | ModelType::Lfm2Embedding
         | ModelType::Ministral3Embedding

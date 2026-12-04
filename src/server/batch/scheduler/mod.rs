@@ -93,7 +93,8 @@ use super::sequence::{
 };
 use super::stop_matcher::StopMatcher;
 use super::tick_policy::{
-    TickChoice, TickState, decide_tick, mixed_step_enabled, resolve_prefill_grant_interval,
+    SchedulerTick, TickChoice, TickState, decide_scheduler_tick, mixed_step_enabled,
+    resolve_prefill_grant_interval,
 };
 
 use pad_trim::should_align_prefill;
@@ -378,7 +379,8 @@ pub struct BatchScheduler {
     active_batch: ActiveBatch,
 
     // -- Tokenizer --
-    tokenizer: MlxcelTokenizer,
+    /// Shared with the output thread (#3669), which detokenizes routed rows.
+    tokenizer: Arc<MlxcelTokenizer>,
     /// Memo for the tokenized `--reasoning-budget-message` (#1470), keyed by
     /// the message text so a changed live setting re-encodes. One entry is
     /// enough: the message is a server-wide setting delivered per request.
@@ -451,6 +453,21 @@ pub struct BatchScheduler {
     /// `0` disables the grant and restores the pre-#1011 starvation.
     prefill_grant_interval: u32,
 
+    /// `--max-num-batched-tokens` (issue #3670): the per-step token budget
+    /// that, when set, replaces the tick alternation with
+    /// [`super::tick_policy::plan_budgeted_step`]. `None` (the default on
+    /// every backend) keeps `decide_tick` unchanged.
+    max_num_batched_tokens: Option<usize>,
+
+    /// The budgeted step [`Self::decide_action`] planned for this tick, taken
+    /// by the run loop's `BudgetedStep` arm (issue #3670).
+    pending_budgeted_step: Option<super::tick_policy::BudgetedStep>,
+
+    /// Piece size a budgeted step assigns to the prefill it is running; `None`
+    /// outside that window, so [`Self::prefill_chunk_for_tick`] keeps its
+    /// adaptive policy (issue #3670).
+    prefill_chunk_override: Option<usize>,
+
     /// Issue #1011 fairness ledger: consecutive contended ticks that resolved
     /// to `Decode` since the parked chunked prefill last ran a chunk.
     ///
@@ -504,6 +521,8 @@ pub struct BatchScheduler {
     max_batch_prefill_tokens: usize,
     /// Decode-time sequence-state backend used by this scheduler.
     decode_storage_backend: DecodeStorageBackend,
+    #[cfg(test)]
+    paged_block_size_override: Option<usize>,
 
     /// Server-wide KV cache quantization mode.
     ///
@@ -516,6 +535,8 @@ pub struct BatchScheduler {
     ///
     /// Defaults to [`KVCacheMode::Fp16`] (bit-exact baseline).
     kv_cache_mode: KVCacheMode,
+    /// Per-layer FP8 KV scales from the checkpoint (issue #3666).
+    paged_kv_scales: Option<Vec<mlxcel_core::cache::PagedKvScale>>,
 
     /// server-wide batch KV quantization configuration.
     ///
@@ -585,6 +606,19 @@ pub struct BatchScheduler {
     /// shares one flag across the schedulers it rebuilds on wake from idle
     /// sleep (see [`Self::with_context_shift_fallback_warned`]).
     context_shift_fallback_warned: Arc<AtomicBool>,
+
+    /// Opt-in full-size sliding-window KV retention (`--swa-full`, issue
+    /// #3257). Carried into `CachePool::set_swa_full`.
+    swa_full: bool,
+
+    /// Optional `model_type` string from `config.json` for naming the model in
+    /// the `--swa-full` no-effect warning.
+    swa_full_model_type: Option<String>,
+
+    /// Set once the `--swa-full` no-effect warning has been logged for this
+    /// model (shared across idle sleep/wake cycles, like
+    /// `context_shift_fallback_warned`).
+    swa_full_no_effect_warned: Arc<AtomicBool>,
 
     /// The sequence whose prefill last reset the single model-owned slot of
     /// a family that cannot batch (NemotronNAS, LongCat). Releasing exactly
@@ -863,6 +897,55 @@ pub struct BatchScheduler {
     /// machine and every invalidation trigger.
     decode_lookahead: Option<DecodeLookahead>,
 
+    /// Persistent per-step input buffers (#3667): resolved at the first
+    /// decode step, `On` only on CUDA. See [`step_inputs`].
+    step_inputs: step_inputs::StepInputsSlot,
+
+    /// Whether a pooled decode step is padded to its bucket (#3667): the
+    /// `MLXCEL_DECODE_PADDING` resolution, read once at construction.
+    decode_padding: bool,
+
+    /// How decode steps use captured CUDA graphs (#3668): the
+    /// `MLXCEL_DECODE_GRAPHS` resolution, off on every backend but CUDA.
+    /// Applied to the engine when the step-input buffers resolve to on.
+    decode_graph_mode: mlxcel_core::step_graph::DecodeGraphMode,
+
+    /// Largest bucket captured as a decode graph: the
+    /// `MLXCEL_DECODE_GRAPH_MAX_BS` resolution, `None` for no cap.
+    decode_graph_max_bucket: Option<usize>,
+
+    /// Whether `MLXCEL_DECODE_GRAPH_PIPELINE` leaves pipelined decode graphs
+    /// on (#3669). Takes effect only where `decode_graph_mode` pipelines, so
+    /// never off CUDA. See [`graph_pipeline`].
+    decode_graph_pipeline: bool,
+
+    /// Whether `MLXCEL_PIPELINE_ADMISSION_JOIN` leaves admissions joining the
+    /// pipelined decode loop on (#3669). Takes effect only with pipelined
+    /// decode graphs, so never off CUDA. See [`admission_join`].
+    admission_join: bool,
+
+    /// Admission joins this scheduler ran (#3669), for tests.
+    #[cfg(test)]
+    pub(super) admission_joins: usize,
+
+    /// The worker's output thread (#3669), started by
+    /// [`Self::enable_output_thread`] on CUDA. `None` keeps every request's
+    /// detokenization and streaming on the scheduler thread.
+    ///
+    /// Keep this field after every field that holds a `SequenceInfo`
+    /// (`active_batch`, `prefill_queue`, `chunked_prefill_seq`): fields drop
+    /// in declaration order, and the worker's drop joins its thread, which
+    /// ends only once every routed row has dropped its queue handle.
+    output_worker: Option<crate::server::batch::output_thread::OutputWorker>,
+
+    /// The open pad rows of [`Self::decode_padding`], reused from step to
+    /// step and closed when the batch empties.
+    decode_pad_rows: Vec<SequenceId>,
+
+    /// Decode forwards that ran with pad rows.
+    #[cfg(test)]
+    decode_padded_forwards: usize,
+
     /// `MLXCEL_FORCE_SYNC` kill switch, read once at construction (mirrors the
     /// CLI generation loop's hoisted env probe). When `true` the scheduler
     /// never engages the lookahead pipeline and every decode tick runs
@@ -887,9 +970,12 @@ struct DecodeLookahead {
     /// Active sequence id set this step was built for, in batch order. The
     /// pipeline is only consumed when the next tick decodes this identical set.
     ids: Vec<SequenceId>,
-    /// `[B]` device token-id array (uint32), one per `ids` entry, already
-    /// scheduled with `async_eval`.
+    /// Device token-id array (uint32) whose first `ids.len()` entries are
+    /// the rows' tokens: `[B]` scheduled with `async_eval`, or the `[bucket]`
+    /// tokens of a pipelined decode-graph step (#3669), pad rows last.
     tokens: UniquePtr<mlxcel_core::MlxArray>,
+    /// How the tokens reach the host; see [`graph_pipeline`].
+    read: graph_pipeline::LookaheadRead,
 }
 
 /// Pure decision: may the lookahead pipeline stay engaged for the next tick?
@@ -1105,15 +1191,21 @@ fn validate_dense_detached_kv_modes_against_table(
 }
 
 mod admission;
+mod admission_join;
 mod admission_watermark;
 mod block_reclaim;
+mod budgeted_step;
 mod config;
+mod decode_graphs;
 mod decode_tick;
+mod graph_pipeline;
 mod handoff;
 #[path = "../scheduler.rs"]
 mod mtp_dispatch;
+mod output_routing;
 mod pad_trim;
 mod paged_layout;
+mod paged_sliding;
 mod planned_prefill;
 mod prefill;
 mod prompt_cache;
@@ -1125,6 +1217,7 @@ mod request_memory;
 mod run_loop;
 mod shared_budget;
 mod speculative_finalize;
+mod step_inputs;
 pub(crate) mod step_rows;
 
 #[cfg(test)]
@@ -1165,6 +1258,9 @@ mod scheduler_muse_glimmer_parallel_tests;
 #[path = "../scheduler_model_owned_cache_tests.rs"]
 mod scheduler_model_owned_cache_tests;
 
+#[cfg(test)]
+#[path = "../scheduler_paged_sliding_tests.rs"]
+mod scheduler_paged_sliding_tests;
 #[cfg(test)]
 #[path = "../scheduler_warmup_boundary_tests.rs"]
 mod scheduler_warmup_boundary_tests;
@@ -1226,6 +1322,10 @@ mod scheduler_state_checkpoint_tests;
 mod scheduler_model_owned_pad_trim_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_sliding_window_tests.rs"]
+mod scheduler_sliding_window_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_model_owned_lookahead_tests.rs"]
 mod scheduler_model_owned_lookahead_tests;
 
@@ -1236,6 +1336,18 @@ mod scheduler_lookahead_read_failure_tests;
 #[cfg(test)]
 #[path = "../scheduler_real_batch_parity_tests.rs"]
 mod scheduler_real_batch_parity_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_budget_tests.rs"]
+mod scheduler_budget_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_step_inputs_tests.rs"]
+mod scheduler_step_inputs_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_decode_graphs_tests.rs"]
+mod scheduler_decode_graphs_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_prompt_cache_metrics_tests.rs"]

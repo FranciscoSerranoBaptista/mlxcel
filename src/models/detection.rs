@@ -66,6 +66,7 @@ pub(crate) const VLM_VISION_WEIGHT_PREFIXES: &[&str] = &[
     "model.visual.",
     "model.vision_tower.",
     "visual.",
+    "vision.",
     "vision_model.",
 ];
 
@@ -517,6 +518,7 @@ const ENCODER_ONLY_MODEL_TYPES: &[&str] = &[
     "siglip",
     "embedding_gemma2",
     "embedding_gemma2_text",
+    "mistral_contrastive",
 ];
 
 pub(crate) fn is_encoder_only_model_type(model_type: &str) -> bool {
@@ -642,6 +644,7 @@ pub(crate) fn embedding_variant_for_model_type(model_type: &str) -> Option<Model
         "gemma3_text" | "gemma3" => ModelType::Gemma3Embedding,
         "embedding_gemma2" | "embedding_gemma2_text" => ModelType::EmbeddingGemma2,
         "qwen3" => ModelType::Qwen3Embedding,
+        "mistral_contrastive" => ModelType::MistralContrastive,
         "qwen3_vl" => ModelType::Qwen3VLEmbedding,
         "lfm2" => ModelType::Lfm2Embedding,
         "ministral3" => ModelType::Ministral3Embedding,
@@ -722,9 +725,12 @@ pub fn model_type_has_native_video(model_type: ModelType) -> bool {
         model_type,
         ModelType::Gemma4VLM
             | ModelType::Gemma4Unified
+            | ModelType::LlavaOnevisionVLM
             | ModelType::InklingVLM
             | ModelType::KimiVL
             | ModelType::KimiK25
+            | ModelType::Lfm3VL
+            | ModelType::Lfm3Omni
             | ModelType::Qwen2VL
             | ModelType::Qwen25VL
             | ModelType::Qwen3VL
@@ -812,6 +818,47 @@ pub(crate) fn is_longcat_sparse_architecture(v: &Value) -> bool {
         == Some("LongcatCausalLM")
 }
 
+/// `architectures[0]` of the Ling-2.6-flash (`bailing_hybrid`) checkpoints.
+const BAILING_HYBRID_V2_5_ARCHITECTURE: &str = "BailingMoeV2_5ForCausalLM";
+
+/// `architectures[0]` of the Ling-3.0 / Ling-3.1-flash stack that shares the
+/// `bailing_hybrid` `model_type` but is a different architecture (#2385).
+const BAILING_HYBRID_V3_ARCHITECTURE: &str =
+    crate::models::bailing_moe_v3::BAILING_MOE_V3_ARCHITECTURE;
+
+/// Classify a `bailing_hybrid` config by its `architectures[0]`.
+///
+/// `BailingMoeV2_5ForCausalLM` (and an absent or empty list) is the GLA plus
+/// MLA stack of Ling-2.6-flash. `BailingMoeV3ForCausalLM` is Ling-3.0 /
+/// Ling-3.1-flash: KDA plus head-gated MLA with no GLA (#2385), a different
+/// decoder that the same `model_type` string cannot tell apart. Loading either
+/// on the other's decoder would run the wrong attention and recurrence on
+/// weights that still decode fluent text, which is why the dispatch reads
+/// `architectures`, as mlx-lm's `MODEL_ARCHITECTURE_REMAPPING` does.
+///
+/// Any other architecture string under this `model_type` is refused: there is
+/// no third spelling of these stacks, and guessing would repeat the
+/// silent-wrong-model failure the architecture dispatch exists to prevent.
+pub(crate) fn bailing_hybrid_model_type(v: &Value) -> Result<ModelType> {
+    let architecture = v
+        .get("architectures")
+        .and_then(Value::as_array)
+        .and_then(|entries| entries.first())
+        .and_then(Value::as_str);
+    match architecture {
+        Some(BAILING_HYBRID_V2_5_ARCHITECTURE) => Ok(ModelType::BailingHybrid),
+        // mlx-lm's own V2.5 reference exposes no `architectures` entry at all.
+        None => Ok(ModelType::BailingHybrid),
+        Some(BAILING_HYBRID_V3_ARCHITECTURE) => Ok(ModelType::BailingMoeV3),
+        Some(other) => Err(anyhow::anyhow!(
+            "config.json declares model_type \"bailing_hybrid\" with architectures[0] = \
+             {other:?}, which is neither BailingMoeV2_5ForCausalLM (Ling-2.6-flash) nor \
+             BailingMoeV3ForCausalLM (Ling-3.0 / Ling-3.1-flash). Refusing rather than loading \
+             an unknown architecture on either Bailing hybrid decoder."
+        )),
+    }
+}
+
 /// Detect a model type from an already parsed config using caller-supplied filesystem probes.
 ///
 /// The loader passes probes that may inspect SafeTensors indexes or headers, while metadata-only callers can pass bounded probes that fail closed when a decision would require reading weight headers. Keeping the dispatch here prevents UI catalog support from drifting into a second handwritten model list.
@@ -870,6 +917,14 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
     // arm below.
     if v["model_type"].is_null() && is_longcat_sparse_architecture(v) {
         return Ok(ModelType::LongcatFlashSparse);
+    }
+
+    // `speridlabs/idol` publishes no `model_type`; the dense registry names it
+    // from its network layout, so point at `mlxcel predict` here as well.
+    if crate::vision::dense::idol::is_idol_config(v) {
+        return Err(anyhow::anyhow!(
+            "dense prediction checkpoint (idol): use `mlxcel predict`"
+        ));
     }
 
     let model_type_raw = v["model_type"]
@@ -936,6 +991,21 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
             ModelType::Qwen35,
             ModelType::Qwen35VLM,
         ),
+        // Prism's Hadamard-rotated Qwen3.5 packs (Ternary Bonsai 2). The pack
+        // schema decides the layout: schema 1 is the text-only mlx-lm keying,
+        // schema 2 the mlx-vlm vision-language one. Without a schema, fall back
+        // to the same vision probe as a stock `qwen3_5`.
+        "prism_hadamard_qwen35" => match v.get("schema_version").and_then(|v| v.as_u64()) {
+            Some(1) => Ok(ModelType::Qwen35),
+            Some(2) => Ok(ModelType::Qwen35VLM),
+            _ => detect_text_or_vlm_by_weights(
+                v,
+                model_path,
+                probes,
+                ModelType::Qwen35,
+                ModelType::Qwen35VLM,
+            ),
+        },
         "qwen3_5_moe" => detect_text_or_vlm_by_weights(
             v,
             model_path,
@@ -943,15 +1013,20 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
             ModelType::Qwen35Moe,
             ModelType::Qwen35MoeVLM,
         ),
-        // Qwen3.8-Flash-Next. Only the vision-language model exists; a prompt
-        // without images runs through the same wrapper.
-        "qwen4_exp" => Ok(ModelType::Qwen4ExpVLM),
+        // Qwen3.8-Flash-Next (`qwen4_exp`) and Qwen4-35B-A3B (`qwen4_moe`,
+        // `qwen4_moe_text`; issue #3767). One wrapper serves both builds: a
+        // prompt without images runs through it, and a checkpoint with no
+        // `vision_config` loads it without a vision tower.
+        mt if mlxcel_core::drafter::is_qwen4_exp_family_model_type(mt) => {
+            Ok(ModelType::Qwen4ExpVLM)
+        }
         // mlx-vlm's text-only Qwen 3.5 exports (`mlx_vlm/models/qwen3_5_text`):
         // always the text model, so no VLM weight probe (#2384).
         "qwen3_5_text" => Ok(ModelType::Qwen35),
         "qwen3_5_moe_text" => Ok(ModelType::Qwen35Moe),
         "qwen2_moe" => Ok(ModelType::Qwen2Moe),
         "gemma" => Ok(ModelType::Gemma),
+        "gear" => Ok(ModelType::Gear),
         "gemma2" => Ok(ModelType::Gemma2),
         "gemma3" | "gemma3_text" => detect_text_or_vlm_by_weights(
             v,
@@ -1026,6 +1101,18 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "deepseek_v32" | "deepseek_v3.2" => Ok(ModelType::DeepSeekV32),
         "hy_v4" => Ok(ModelType::HyV4),
         "deepseek_v4" => Ok(ModelType::DeepSeekV4),
+        // DeepSeek-V4.1. The top-level VLM config nests the text decoder under
+        // `text_config`; the text-only export names it `deepseek_v41_text`.
+        // A `deepseek_v41` config with `vision_config` and shipped `vision.*`
+        // tensors routes to the VLM, and any other to the text decoder (#2389).
+        "deepseek_v41" => detect_text_or_vlm_by_weights(
+            v,
+            model_path,
+            probes,
+            ModelType::DeepSeekV41,
+            ModelType::DeepSeekV41VLM,
+        ),
+        "deepseek_v41_text" => Ok(ModelType::DeepSeekV41),
         "xing4_0" => Ok(ModelType::Xing40),
         "dots1" => Ok(ModelType::Dots1),
         "cohere" => Ok(ModelType::Cohere),
@@ -1062,6 +1149,11 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "mimo_v2" => Ok(ModelType::MiMoV2VLM),
         "bailing_moe" => Ok(ModelType::BailingMoe),
         "bailing_moe_linear" => Ok(ModelType::BailingMoeLinear),
+        // Ling-2.6-flash and the Ling-3.x stack both declare this model_type.
+        // The architectures field separates them; see
+        // [`bailing_hybrid_model_type`].
+        "bailing_hybrid" => bailing_hybrid_model_type(v),
+        "omoikane" => Ok(ModelType::Omoikane),
         "afmoe" => Ok(ModelType::Afmoe),
         "arcee" => Ok(ModelType::Arcee),
         // `Kwai-Klear/Klear-46B-A2.5B-Instruct` declares the CAPITALIZED
@@ -1076,12 +1168,14 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "apertus" => Ok(ModelType::Apertus),
         "seed_oss" => Ok(ModelType::SeedOss),
         "granite" => Ok(ModelType::Granite),
+        "granitemoe" => Ok(ModelType::GraniteMoe),
         "exaone" => Ok(ModelType::ExaOne),
         "exaone4" => Ok(ModelType::ExaOne4),
         "exaone_moe" => Ok(ModelType::ExaOneMoe),
         "olmo" => Ok(ModelType::Olmo),
         "olmo2" => Ok(ModelType::Olmo2),
         "olmo3" => Ok(ModelType::Olmo3),
+        "olmo_hybrid" => Ok(ModelType::OlmoHybrid),
         "openelm" => Ok(ModelType::OpenElm),
         "gpt2" => Ok(ModelType::Gpt2),
         "nanochat" => Ok(ModelType::NanoChat),
@@ -1099,6 +1193,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "flint" => Ok(ModelType::Flint),
         "laguna" => Ok(ModelType::Laguna),
         "limite" => Ok(ModelType::Limite),
+        "ricursive" => Ok(ModelType::Ricursive),
         "minicpm" => Ok(ModelType::MiniCPM),
         "minicpm3" => Ok(ModelType::MiniCPM3),
         "stablelm" => Ok(ModelType::StableLM),
@@ -1117,6 +1212,17 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "falcon_h1" => Ok(ModelType::FalconH1),
         "lfm2" => Ok(ModelType::Lfm2),
         "lfm3" => Ok(ModelType::Lfm3),
+        // `lfm3_vl` is the LFM3-VL generator. `LiquidAI/d1-2B` shares the
+        // model type but declares a `D1Model` architecture; the generation
+        // loader refuses it before reading weights (issue #3218 owns the
+        // decision path).
+        "lfm3_vl" | "lfm3-vl" => Ok(ModelType::Lfm3VL),
+        "lfm3_audio" => Ok(ModelType::Lfm3Audio),
+        // `lfm3_omni` is the image/video/audio-in, text/speech-out generator.
+        // `LiquidAI/d1-Omni-2B` shares the model type but declares a `D1Model`
+        // architecture; the generation loader refuses it (issue #3218 owns the
+        // decision path).
+        "lfm3_omni" => Ok(ModelType::Lfm3Omni),
         "lfm2_vl" | "lfm2-vl" => Ok(ModelType::Lfm2VL),
         "lfm2_moe" => Ok(ModelType::Lfm2Moe),
         // A directory holding only the native `mtp.safetensors` head (no
@@ -1146,7 +1252,10 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // type must win before any text_config fallback routes it to NemotronH.
         "nemotron_voicechat" => Ok(ModelType::NemotronVoiceChat),
         "nemotron_h" => Ok(ModelType::NemotronH),
-        "nemotron_h_nano_omni" | "nemotronh_nano_omni_reasoning_v3" => {
+        // `nemotron_h_omni` is Nemotron 3.5 Super VL: the same Omni VLM path as
+        // Nano Omni with a larger Nemotron-H decoder, an optional vision final
+        // LayerNorm, and the same RADIO tower.
+        "nemotron_h_nano_omni" | "nemotronh_nano_omni_reasoning_v3" | "nemotron_h_omni" => {
             Ok(ModelType::NemotronHNanoOmniVLM)
         }
         "nemotron-nas" => Ok(ModelType::NemotronNAS),
@@ -1224,6 +1333,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "youtu" | "youtu_llm" => Ok(ModelType::YoutuLLM),
         "youtu_vl" => Ok(ModelType::YoutuVLM),
         "internvl_chat" => Ok(ModelType::InternVLChatVLM),
+        "internvl" => Ok(ModelType::InternVLHfVLM),
         // LLM-jp-VL: one architecture, two released text backbones
         // (`llm_config.model_type` is `llama` for llm-jp-4-vl-9B-beta and
         // `qwen3` for Jagle-VL-2.2B). Both label themselves `llmjpvl`.
@@ -1248,9 +1358,11 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "idefics2" => Ok(ModelType::Idefics2),
         "minicpmo" => Ok(ModelType::MiniCPMOVLM),
         "minicpmv4_6" => Ok(ModelType::MiniCPMV46VLM),
+        "minicpmv4_7" => Ok(ModelType::MiniCPMV47VLM),
         "minicpm_ocr" => Ok(ModelType::MiniCPMOcrVLM),
         "moondream3" => Ok(ModelType::Moondream3VLM),
         "moondream2" | "moondream1" => Ok(ModelType::Moondream2VLM),
+        "llava_onevision" => Ok(ModelType::LlavaOnevisionVLM),
         "granite_vision" => Ok(ModelType::GraniteVisionVLM),
         "granite4_vision" => Ok(ModelType::Granite4VisionVLM),
         "granite_docling" => Ok(ModelType::GraniteDoclingVLM),

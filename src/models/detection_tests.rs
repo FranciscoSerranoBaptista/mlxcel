@@ -66,6 +66,26 @@ fn temp_path(name: &str) -> PathBuf {
 }
 
 #[test]
+fn minicpmv47_detects_dense_and_moe_as_ordered_frame_vlms() {
+    for text_type in ["qwen3_5_text", "qwen3_5_moe_text"] {
+        let model_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            model_dir.path().join("config.json"),
+            json!({
+                "model_type": "minicpmv4_7",
+                "architectures": ["MiniCPMV4_7ForConditionalGeneration"],
+                "text_config": {"model_type": text_type}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let family = super::detection::get_model_type(model_dir.path()).unwrap();
+        assert_eq!(family, ModelType::MiniCPMV47VLM);
+        assert!(!super::detection::model_type_has_native_video(family));
+    }
+}
+
+#[test]
 fn inkling_model_type_aliases_are_detected() {
     for model_type in ["inkling_mm_model", "inkling"] {
         let model_dir = temp_path(model_type);
@@ -279,6 +299,29 @@ fn nemotron_voicechat_model_type_is_detected() {
     assert_eq!(detected, ModelType::NemotronVoiceChat);
 
     fs::remove_dir_all(model_dir).unwrap();
+}
+
+#[test]
+fn nemotron_h_omni_routes_to_the_omni_vlm() {
+    // Nemotron 3.5 Super VL declares `nemotron_h_omni` at the top level and
+    // nests the Nemotron-H decoder under `llm_config`. Both Nano Omni and
+    // Super VL load through the same Omni VLM path.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "model_type": "nemotron_h_omni",
+            "architectures": ["NemotronH_Omni_Reasoning_V3"],
+            "llm_config": {"model_type": "nemotron_h"},
+            "vision_config": {"model_type": "radio_v2_5_h"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        super::detection::get_model_type(dir.path()).unwrap(),
+        ModelType::NemotronHNanoOmniVLM
+    );
 }
 
 #[test]
@@ -599,11 +642,74 @@ fn gpt_bigcode_model_type_is_detected() {
 }
 
 #[test]
+fn gear_model_type_is_detected() {
+    // Gear is its own `model_type`; `architectures` is `GearForCausalLM`.
+    assert_eq!(
+        detect_config(
+            "gear",
+            json!({
+                "model_type": "gear",
+                "architectures": ["GearForCausalLM"]
+            })
+        ),
+        ModelType::Gear
+    );
+}
+
+#[test]
 fn gptj_model_type_is_detected() {
     assert_eq!(
         detect_config("gptj", json!({ "model_type": "gptj" })),
         ModelType::GptJ
     );
+}
+
+#[test]
+fn granitemoe_model_type_is_detected_apart_from_granite_and_the_hybrid() {
+    let detected = detect_config(
+        "granitemoe",
+        json!({
+            "model_type": "granitemoe",
+            "architectures": ["GraniteMoeForCausalLM"],
+            "num_local_experts": 32,
+            "num_experts_per_tok": 8
+        }),
+    );
+    assert_eq!(detected, ModelType::GraniteMoe);
+    assert_eq!(
+        detect_config("granite", json!({ "model_type": "granite" })),
+        ModelType::Granite
+    );
+    assert_eq!(
+        detect_config(
+            "granitemoehybrid",
+            json!({ "model_type": "granitemoehybrid" })
+        ),
+        ModelType::GraniteMoeHybrid
+    );
+
+    // GraniteMoeShared adds a shared expert this port does not load, so it must
+    // stay unsupported rather than load as `granitemoe` without that expert.
+    let model_dir = temp_path("granitemoeshared");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        json!({
+            "model_type": "granitemoeshared",
+            "architectures": ["GraniteMoeSharedForCausalLM"],
+            "num_local_experts": 32,
+            "num_experts_per_tok": 8,
+            "shared_intermediate_size": 1024
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = super::detection::get_model_type(&model_dir)
+        .unwrap_err()
+        .to_string();
+    fs::remove_dir_all(model_dir).unwrap();
+    assert!(err.contains("Unsupported model type"), "{err}");
+    assert!(err.contains("granitemoeshared"), "{err}");
 }
 
 #[test]
@@ -1024,6 +1130,17 @@ fn mellum_model_type_is_detected() {
 }
 
 #[test]
+fn ricursive_model_type_is_detected() {
+    assert_eq!(
+        detect_config(
+            "ricursive",
+            json!({ "model_type": "ricursive", "architectures": ["RicursiveForCausalLM"] })
+        ),
+        ModelType::Ricursive
+    );
+}
+
+#[test]
 fn limite_model_type_is_detected() {
     let model_dir = temp_path("limite_text");
     fs::create_dir_all(&model_dir).unwrap();
@@ -1337,6 +1454,20 @@ fn deepseek_v2_label_keeps_the_deepseek_v2_route() {
 
         fs::remove_dir_all(model_dir).unwrap();
     }
+}
+
+#[test]
+fn llava_onevision_qwen2_config_selects_native_video_family() {
+    let model_dir = temp_path("llava_onevision");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        r#"{"architectures":["LlavaOnevisionForConditionalGeneration"],"model_type":"llava_onevision","text_config":{"model_type":"qwen2","hidden_size":896},"vision_config":{"model_type":"siglip_vision_model","image_size":384,"patch_size":14}}"#,
+    ).unwrap();
+    let detected = super::detection::get_model_type(&model_dir).unwrap();
+    assert_eq!(detected, ModelType::LlavaOnevisionVLM);
+    assert!(super::detection::model_type_has_native_video(detected));
+    fs::remove_dir_all(model_dir).unwrap();
 }
 
 #[test]
@@ -1692,6 +1823,17 @@ const LOGIT_SCORE_MODULES: &str = r#"[
     {"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
     {"idx": 1, "name": "1", "path": "1_LogitScore", "type": "custom.LogitScore"}
 ]"#;
+
+#[test]
+fn mistral_contrastive_detects_from_model_type_alone() {
+    let family = detect_layout(
+        "mistral_contrastive",
+        &json!({"model_type": "mistral_contrastive"}),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(family, ModelType::MistralContrastive);
+}
 
 #[test]
 fn encoder_only_model_types_detect_as_embedding_without_pooling_files() {
@@ -2673,6 +2815,34 @@ fn dense_checkpoint_redirects_generate_to_predict() {
 }
 
 #[test]
+fn idol_checkpoint_without_model_type_redirects_to_predict() {
+    // `speridlabs/idol` has no `model_type`; its network layout names it.
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"denoiser":{"name":"LatentSeqMMFlowModel","args":{}},"decoder_gs":{},"image_encoders":{}}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "dense prediction checkpoint (idol): use `mlxcel predict`"
+    );
+    // Without the IDOL keys the missing `model_type` is still reported.
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"denoiser":{"name":"LatentSeqMMFlowModel"}}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("model_type not found"), "{error}");
+}
+
+#[test]
 fn indic_ocr_ocr_stage_routes_to_the_qwen35_vlm_loader() {
     let directory = tempfile::TempDir::new().unwrap();
     std::fs::write(
@@ -2929,5 +3099,94 @@ fn nemotron_parse_v35_raw_and_converted_detection() {
         fs::write(dir.path().join("config.json"), config).unwrap();
         let family = super::detection::get_model_type(dir.path()).unwrap();
         assert_eq!(format!("{family:?}"), "NemotronParseV35VLM");
+    }
+}
+
+#[test]
+fn internvl_hf_detection_uses_hf_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "architectures": ["InternVLForConditionalGeneration"], "model_type": "internvl",
+            "vision_config": {"model_type": "internvl_vision"},
+            "text_config": {"model_type": "qwen3"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        super::detection::get_model_type(dir.path()).unwrap(),
+        ModelType::InternVLHfVLM
+    );
+}
+
+#[test]
+fn olmo_hybrid_model_type_is_detected() {
+    let model_dir = temp_path("olmo_hybrid");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "olmo_hybrid",
+            "architectures": ["OlmoHybridForCausalLM"],
+            "hidden_size": 3840,
+            "num_hidden_layers": 32
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        super::detection::get_model_type(&model_dir).unwrap(),
+        ModelType::OlmoHybrid
+    );
+    fs::remove_dir_all(model_dir).unwrap();
+}
+
+/// Issue #3767: the released `Qwen/Qwen4-35B-A3B` `config.json` (revision
+/// `c06f0c19d9411aba77f8d5948f69ae825c7161cb`) and the text-only mlx-lm
+/// conversion's (`mlx-community/Qwen4-35B-A3B-4bit-text`, revision
+/// `a273992c21ffb7ce7fdfd67c360a6497d5bb364f`, which has no `vision_config`)
+/// both detect as the `qwen4_exp` model type.
+#[test]
+fn qwen4_moe_released_configs_detect_as_the_qwen4_exp_model_type() {
+    for (name, config) in [
+        (
+            "qwen4_moe_official",
+            include_str!("../../tests/fixtures/qwen4_moe/Qwen4-35B-A3B.config.json"),
+        ),
+        (
+            "qwen4_moe_4bit_text",
+            include_str!("../../tests/fixtures/qwen4_moe/Qwen4-35B-A3B-4bit-text.config.json"),
+        ),
+    ] {
+        let config: serde_json::Value = serde_json::from_str(config).unwrap();
+        assert_eq!(config["model_type"], "qwen4_moe", "{name}");
+        assert_eq!(
+            config["text_config"]["model_type"], "qwen4_moe_text",
+            "{name}"
+        );
+        assert_eq!(
+            detect_config(name, config),
+            ModelType::Qwen4ExpVLM,
+            "{name}"
+        );
+    }
+}
+
+/// Every spelling in the shared alias list detects, including a text-only
+/// export that declares `qwen4_moe_text` at the top level.
+#[test]
+fn every_qwen4_exp_family_model_type_detects() {
+    for model_type in mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES {
+        assert_eq!(
+            detect_config(
+                &format!("family_{model_type}"),
+                json!({"model_type": model_type, "text_config": {}})
+            ),
+            ModelType::Qwen4ExpVLM,
+            "{model_type}"
+        );
     }
 }
