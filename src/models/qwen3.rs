@@ -531,6 +531,12 @@ fn push_linear_arrays<'a>(out: &mut Vec<&'a MlxArray>, layer: &'a UnifiedLinear)
             out.extend(weight.biases.as_ref().and_then(|b| b.as_ref()));
             out.extend(bias.as_ref().and_then(|b| b.as_ref()));
         }
+        UnifiedLinear::HadamardQuantized { weight, signs, .. } => {
+            out.extend(weight.weight.as_ref());
+            out.extend(weight.scales.as_ref());
+            out.extend(weight.biases.as_ref().and_then(|b| b.as_ref()));
+            out.extend(signs.as_ref().and_then(|s| s.as_ref()));
+        }
     }
 }
 
@@ -791,6 +797,12 @@ impl Qwen3Model {
                 out.extend(table.weight.as_ref());
                 out.extend(table.scales.as_ref());
                 out.extend(table.biases.as_ref().and_then(|b| b.as_ref()));
+            }
+            UnifiedEmbedding::HadamardQuantized { table, signs, .. } => {
+                out.extend(table.weight.as_ref());
+                out.extend(table.scales.as_ref());
+                out.extend(table.biases.as_ref().and_then(|b| b.as_ref()));
+                out.extend(signs.as_ref().and_then(|s| s.as_ref()));
             }
         }
         for layer in &self.layers {
