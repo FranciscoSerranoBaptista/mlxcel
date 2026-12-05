@@ -3415,10 +3415,17 @@ fn build_model_app(
     let chat_template = ChatTemplateProcessor::from_model_path(model_path)?.unwrap_or_default();
     let batch_metrics = Arc::new(super::state::BatchMetrics::new());
     let batch_observability = Arc::new(super::batch::BatchObservability::new());
-    let provider = ModelProvider::new_with_server_config(
+    // The cross-request prompt-prefix cache, sized for this model exactly as
+    // `start_server` sizes it for a single-model server. Without it a routed
+    // model never reused a prompt prefix and reported no `cached_tokens`.
+    let mut config = config;
+    let prompt_cache_store =
+        super::startup::resolve_prompt_cache_store(&mut config, model_path, &batch_metrics);
+    let provider = ModelProvider::new_with_server_config_and_prompt_cache(
         model_path.to_path_buf(),
         None,
         &config,
+        prompt_cache_store.clone(),
         batch_metrics.clone(),
         batch_observability.clone(),
     )?;
@@ -3439,6 +3446,7 @@ fn build_model_app(
     )
     .with_media_support(media_support)
     .with_video_dir_allowlist(video_dir_allowlist)
+    .with_prompt_cache(prompt_cache_store)
     .with_responses_store(responses_store);
     let router = super::app::create_app_without_cors(state.clone());
     Ok((state, router))
