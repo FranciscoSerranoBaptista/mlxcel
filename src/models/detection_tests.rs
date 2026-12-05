@@ -665,6 +665,31 @@ fn gptj_model_type_is_detected() {
 }
 
 #[test]
+fn glm_model_type_is_detected_apart_from_glm4() {
+    // `GlmForCausalLM` (GLM-4-9B `-hf`, GLM-Edge) says `glm`; it is not the
+    // `glm4` block with the two extra post-norms.
+    assert_eq!(
+        detect_config(
+            "glm",
+            json!({
+                "model_type": "glm",
+                "architectures": ["GlmForCausalLM"],
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2
+            }),
+        ),
+        ModelType::Glm
+    );
+    assert_eq!(
+        detect_config(
+            "glm4-not-glm",
+            json!({ "model_type": "glm4", "architectures": ["Glm4ForCausalLM"] })
+        ),
+        ModelType::Glm4
+    );
+}
+
+#[test]
 fn granitemoe_model_type_is_detected_apart_from_granite_and_the_hybrid() {
     let detected = detect_config(
         "granitemoe",
@@ -1833,6 +1858,34 @@ fn mistral_contrastive_detects_from_model_type_alone() {
     )
     .unwrap();
     assert_eq!(family, ModelType::MistralContrastive);
+}
+
+/// `ibm-granite/granite-embedding-748m-vision-r2` ships a multi-vector
+/// Sentence Transformers pipeline (`modules.json` with a CLS `Pooling` and a
+/// `2_Dense` token projection); either signal, or the `model_type` alone,
+/// routes it to the Granite Embedding Vision family.
+#[test]
+fn granite_embedding_vision_detects_with_and_without_its_pipeline_files() {
+    let config = json!({
+        "model_type": "modernvbertr2_granite_naflex_qformer",
+        "architectures": ["ModernVBertGraniteNaflexQformerModel"],
+    });
+    let modules = r#"[
+        {"idx": 0, "name": "0", "path": "", "type": "query_preprocessing.GraniteVisionTransformer"},
+        {"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.sentence_transformer.modules.pooling.Pooling"},
+        {"idx": 2, "name": "2", "path": "2_Dense", "type": "sentence_transformers.base.modules.dense.Dense"}
+    ]"#;
+    let pooling = r#"{"embedding_dimension": 768, "pooling_mode": "cls"}"#;
+    for files in [
+        &[][..],
+        &[
+            ("modules.json", modules),
+            ("1_Pooling/config.json", pooling),
+        ][..],
+    ] {
+        let family = detect_layout("granite_embedding_vision", &config, files).unwrap();
+        assert_eq!(family, ModelType::GraniteEmbeddingVision);
+    }
 }
 
 #[test]
