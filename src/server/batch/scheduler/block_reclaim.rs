@@ -27,7 +27,7 @@
 //! forward runs.
 
 use super::*;
-use mlxcel_core::prefill_plan::{PrefillCaps, PrefillInput, PrefillPlan};
+use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillInput, PrefillPlan};
 
 /// The scheduler operations the block reclaim loop drives.
 pub(super) trait PagedBlockReclaimer {
@@ -73,6 +73,14 @@ pub(super) trait PagedBlockReclaimer {
     /// calls it before anything is evicted or preempted, so spare blocks are
     /// always the first to go. `true` when anything was released.
     fn release_spare_blocks(&mut self) -> bool {
+        false
+    }
+    /// Give up the blocks set aside for one external prefix restore still in
+    /// flight (issue #3699); its request then prefills from its local
+    /// boundary. `true` when a reservation was released. Counted in
+    /// [`Self::reserved_blocks`], so a view with nothing set aside keeps the
+    /// default.
+    fn cancel_pending_restore(&mut self) -> bool {
         false
     }
 }
@@ -134,6 +142,11 @@ pub(super) fn reclaim_blocks<R: PagedBlockReclaimer + ?Sized>(
     while !room(r) && r.evict_cold_prefix() {
         outcome.evicted += 1;
     }
+    // 1b. Give up blocks set aside for external prefix restores still in
+    //     flight (issue #3699): a provisional reservation never outranks a
+    //     decode row or a parked chunk. Admission (`drop_queued` unset) waits
+    //     for the restore instead.
+    while drop_queued && !room(r) && r.cancel_pending_restore() {}
     // 2. Drop queued requests' adopted prefixes (issue #2088).
     while drop_queued && !room(r) && r.drop_queued_prefix() {
         outcome.dropped_adoptions += 1;
@@ -344,7 +357,11 @@ impl PagedBlockReclaimer for BatchScheduler {
     }
 
     fn reserved_blocks(&self) -> usize {
-        self.chunked_prefill_reserved_blocks()
+        self.chunked_prefill_reserved_blocks() + self.external_prefix_reserved_blocks()
+    }
+
+    fn cancel_pending_restore(&mut self) -> bool {
+        self.cancel_one_external_restore()
     }
 
     fn release_spare_blocks(&mut self) -> bool {
@@ -382,19 +399,14 @@ impl BatchScheduler {
             let caps = PrefillCaps::for_model(self.engine.model(), should_align_prefill())
                 .with_input(input);
             let splits = self.snapshot_splits(seq);
+            let chunk = self.chunked_prefill_reservation_chunk();
             let next_piece = |cursor: usize| {
                 PrefillPlan::next_piece_at(
                     total,
                     seq.prefill_start_offset,
                     splits,
                     cursor,
-                    // Under a token budget a piece can be as long as the
-                    // planner's ceiling, not the contended chunk (#3670).
-                    if self.budget_engaged() {
-                        self.prefill_chunk_policy.alone
-                    } else {
-                        self.prefill_chunk_for_tick()
-                    },
+                    chunk,
                     caps,
                 )
             };
@@ -413,6 +425,23 @@ impl BatchScheduler {
                 .pool()
                 .paged_blocks_to_append(seq.seq_id, remaining + pad)
         })
+    }
+
+    /// The chunk [`Self::chunked_prefill_reserved_blocks`] sizes the next
+    /// piece with.
+    ///
+    /// Under a token budget a piece can be as long as the planner's ceiling,
+    /// not the contended chunk (#3670), and is never grown by a folded tail.
+    /// Otherwise this is the tick's chunk with its short-tail merge decision,
+    /// so the padding counted is that of the piece the tick forwards: on
+    /// Metal the merged piece, whose tile padding differs from the plain
+    /// chunk's (#3052).
+    pub(super) fn chunked_prefill_reservation_chunk(&self) -> PrefillChunk {
+        if self.budget_engaged() {
+            PrefillChunk::fixed(self.prefill_chunk_policy.alone)
+        } else {
+            self.prefill_chunk_for_tick()
+        }
     }
 
     /// Free `need` blocks for the parked chunked prefill's next piece without

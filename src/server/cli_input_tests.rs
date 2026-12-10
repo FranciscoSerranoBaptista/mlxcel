@@ -236,6 +236,8 @@ fn sample_input() -> ServerStartupInput {
         gpu_memory_utilization: None,
         // experimental VLM prefix-cache toggle off in tests (#124 step c).
         enable_vlm_prefix_cache: false,
+        // external prefix tier off in tests (#3699).
+        external_prefix: Default::default(),
         // CORS allow-list unset in tests (#244): permissive default.
         allowed_origins: Vec::new(),
         // Responses API store defaults.
@@ -260,7 +262,9 @@ fn sample_input() -> ServerStartupInput {
         max_denoising_steps: None,
         diffusing_interval: 1,
         diffusion_sampler: "entropy-bound".to_string(),
-        diffusion_threshold: 0.9,
+        diffusion_threshold: None,
+        nld_generation_mode: None,
+        nld_diffusion: crate::server::nld_serve::NldServeOptions::default(),
         rope: crate::cli::rope_args::RopeOverrideArgs::default(),
         cache_compat: crate::cli::cache_args::CacheCompatArgs::default(),
         infill: crate::cli::infill_args::InfillArgs::default(),

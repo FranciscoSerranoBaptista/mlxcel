@@ -603,6 +603,30 @@ fn kv_cache_mode_banner_suffix(
     }
 }
 
+/// Collects up to `max_tokens` sampled tokens. `next_token` receives the
+/// previously accepted token (`None` for the first sample, which reads the
+/// prefill logits) and returns the next sample. An EOS sample ends generation
+/// without being appended, matching the single-process loop, so the caller
+/// neither prints nor counts it (#3781). The model is advanced only when one
+/// more token is needed.
+fn collect_tokens_until_eos(
+    max_tokens: usize,
+    eos_token_ids: &[i32],
+    mut next_token: impl FnMut(Option<i32>) -> Result<i32>,
+) -> Result<Vec<i32>> {
+    let mut tokens = Vec::with_capacity(max_tokens);
+    let mut previous = None;
+    while tokens.len() < max_tokens {
+        let token = next_token(previous)?;
+        if eos_token_ids.contains(&token) {
+            break;
+        }
+        tokens.push(token);
+        previous = Some(token);
+    }
+    Ok(tokens)
+}
+
 fn generate_pipeline_text(
     model_dir: &Path,
     num_layers: usize,
@@ -653,36 +677,32 @@ fn generate_pipeline_text(
     );
     let mut token_history =
         initial_token_history(prompt_tokens, sampling_config.needs_token_history());
-    let mut generated_tokens = Vec::with_capacity(max_tokens);
     let decode_start = Instant::now();
 
-    for _ in 0..max_tokens {
-        let (token_arr, _processed_logits) = sample_token_optimized(
-            current_logits.as_ref().unwrap(),
-            sampling_config,
-            &token_history,
-        );
+    let generated_tokens = collect_tokens_until_eos(max_tokens, &eos_token_ids, |previous| {
+        if let Some(previous) = previous {
+            if sampling_config.needs_token_history() {
+                token_history.push(previous);
+            }
+            let next_input = mlxcel_core::from_slice_i32(&[previous], &[1, 1]);
+            current_logits = worker_loop
+                .run_to_completion(vec![PipelineWorkerInput::new(
+                    request_id.clone(),
+                    next_input,
+                )])?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("Pipeline worker loop did not return a decode output"))?
+                .logits;
+        }
+        let logits = current_logits
+            .as_ref()
+            .ok_or_else(|| anyhow!("Pipeline worker loop returned no logits"))?;
+        let (token_arr, _processed_logits) =
+            sample_token_optimized(logits, sampling_config, &token_history);
         mlxcel_core::eval(&token_arr);
-        let token_id = mlxcel_core::item_i32(&token_arr);
-        generated_tokens.push(token_id);
-        if sampling_config.needs_token_history() {
-            token_history.push(token_id);
-        }
-        if eos_token_ids.contains(&token_id) {
-            break;
-        }
-
-        let next_input = mlxcel_core::from_slice_i32(&[token_id], &[1, 1]);
-        current_logits = worker_loop
-            .run_to_completion(vec![PipelineWorkerInput::new(
-                request_id.clone(),
-                next_input,
-            )])?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("Pipeline worker loop did not return a decode output"))?
-            .logits;
-    }
+        Ok(mlxcel_core::item_i32(&token_arr))
+    })?;
 
     let decode_elapsed = decode_start.elapsed();
     let stats = GenerationStats {
@@ -722,6 +742,32 @@ fn validate_tensor_parallel_args(args: &GenerateArgs) -> Result<()> {
         args.model.adapter.as_deref(),
     )
     .map(|_| ())
+}
+
+/// SenseNova-Loop (#3217) runs only on the classic single-device decode
+/// path: every speculative round loop (MTP, DFlash, a draft model, prompt
+/// lookup) and the tensor- and pipeline-parallel runtimes run the Qwen 3.5
+/// decoder over its physical layers, without the loop and the mHC router. Refused by name
+/// before the model loads, so no drafter or peer is ever contacted.
+fn validate_sensenova_loop_cli_unsupported_options(args: &GenerateArgs) -> Result<()> {
+    if !matches!(
+        mlxcel::models::get_model_type(&args.model.model),
+        Ok(mlxcel::models::ModelType::SenseNovaLoopVLM)
+    ) {
+        return Ok(());
+    }
+    let speculative = args.model.draft_model.is_some()
+        || args.speculative.draft_kind.is_some()
+        || args.speculative.draft_block_size.is_some()
+        || args.prompt_lookup.prompt_lookup;
+    match mlxcel::models::sensenova_loop::unsupported_runtime_reason(
+        speculative,
+        args.tensor_parallel.tp_size > 1,
+        cli_pipeline_requested(args),
+    ) {
+        Some(reason) => Err(anyhow!(reason)),
+        None => Ok(()),
+    }
 }
 
 fn muse_glimmer_cli_target(model_path: &Path) -> bool {
@@ -2752,6 +2798,27 @@ fn run_offline_mtp(
         ));
     }
 
+    // Nemotron-H exactness gate (#3260): the same single call the server's
+    // `mtp_capable_target` makes. The verify forward is the single-token
+    // decode chain, so the probe is expected to pass on every backend; a
+    // divergence still declines.
+    let nemotron_text = match model {
+        LoadedModel::NemotronH(nemotron) => Some(nemotron),
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => Some(&vlm.text_model),
+        _ => None,
+    };
+    if let Some(nemotron) = nemotron_text
+        && !nemotron.mtp_exactness_allows(block_size)
+    {
+        return Err(anyhow!(
+            "Nemotron-H MTP speculative decoding declined: at --draft-block-size \
+             {block_size} the verify block is not byte-identical to the single-token \
+             decode chain, so temperature-0 output would silently differ from \
+             `mlxcel generate` without --draft-model. Set MLXCEL_MTP_ALLOW_INEXACT=1 to \
+             engage anyway and forfeit the byte-identity contract."
+        ));
+    }
+
     // Inkling exactness gate (#1549): the same single call the server's
     // `mtp_capable_target` makes. No static kernel prerequisite; the measured
     // block-vs-chain probe is the whole condition. Before #3409 it declined
@@ -2772,6 +2839,20 @@ fn run_offline_mtp(
              silently differ from `mlxcel generate` without --draft-model. Try a \
              smaller --draft-block-size, or set MLXCEL_MTP_ALLOW_INEXACT=1 to \
              engage anyway and forfeit the byte-identity contract."
+        ));
+    }
+
+    // Mellum (#3263): the same single call the server's `mtp_capable_target`
+    // makes. The verify replays decode steps, so only the rollback's FP16
+    // rotating-storage requirement can decline.
+    if let LoadedModel::Mellum(mellum) = model
+        && !mellum.mtp_exactness_allows(block_size)
+    {
+        return Err(anyhow!(
+            "Mellum MTP speculative decoding declined at --draft-block-size {block_size}: \
+             the verify rollback needs FP16 sliding-window caches and at least two rows. \
+             Use the default --kv-cache-mode and a block size from 2 to 16, or omit \
+             --draft-model."
         ));
     }
 
@@ -2819,11 +2900,17 @@ fn run_offline_mtp(
         LoadedModel::Inkling(inkling) => inkling as &dyn LanguageModel,
         LoadedModel::InklingVLM(vlm) => &vlm.text as &dyn LanguageModel,
         LoadedModel::Glm4MoeLite(glm) => glm as &dyn LanguageModel,
+        LoadedModel::Mellum(mellum) => mellum as &dyn LanguageModel,
+        // Nemotron-H (#3260): text model, or the Omni wrapper Nemotron 3.5
+        // Super VL loads as.
+        LoadedModel::NemotronH(nemotron) => nemotron as &dyn LanguageModel,
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => vlm as &dyn LanguageModel,
         _ => {
             return Err(anyhow!(
                 "--draft-kind mtp is only supported for Gemma 4 (text, VLM, or \
                  Unified), Qwen 3.5 (text or VLM), Qwen3.8-Flash-Next (qwen4_exp), \
-                 Inkling (text or VLM), and GLM-4.7-Flash (glm4_moe_lite) targets; the \
+                 Inkling (text or VLM), GLM-4.7-Flash (glm4_moe_lite), Mellum, and Nemotron-H \
+                 (text or Omni VLM) targets; the \
                  loaded target is not MTP-capable. Use --prompt-lookup for speculation \
                  without a drafter checkpoint, or omit --draft-model."
             ));
@@ -2946,6 +3033,26 @@ fn run_offline_mtp(
             &token_history,
             block_size,
         ),
+        // Nemotron-H (#3260): the adapter runs on the text model's fallback
+        // slot, the one classic CLI decode uses.
+        LoadedModel::NemotronH(nemotron) => drive_offline_mtp(
+            mlxcel::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::fallback(nemotron),
+            drafter,
+            prompt_tokens,
+            max_tokens,
+            &sampling,
+            &token_history,
+            block_size,
+        ),
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => drive_offline_mtp(
+            mlxcel::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::fallback_vl(vlm),
+            drafter,
+            prompt_tokens,
+            max_tokens,
+            &sampling,
+            &token_history,
+            block_size,
+        ),
         LoadedModel::Inkling(inkling) => drive_offline_mtp(
             mlxcel::models::inkling_mtp_target::InklingMtpTargetAdapter::new(inkling, None),
             drafter,
@@ -2968,6 +3075,17 @@ fn run_offline_mtp(
         // MTP fallback slot, the offline / single-row CLI shape.
         LoadedModel::Glm4MoeLite(glm) => drive_offline_mtp(
             mlxcel::models::glm4_moe_lite_mtp_target::Glm4MoeLiteMtpTargetAdapter::new(glm, None),
+            drafter,
+            prompt_tokens,
+            max_tokens,
+            &sampling,
+            &token_history,
+            block_size,
+        ),
+        // Mellum (#3263): the wrapper's fallback slot, the slot classic
+        // `mlxcel generate` decodes on.
+        LoadedModel::Mellum(mellum) => drive_offline_mtp(
+            mlxcel::models::mellum_mtp_target::MellumMtpTargetAdapter::fallback(mellum),
             drafter,
             prompt_tokens,
             max_tokens,
@@ -3261,6 +3379,9 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         args.model.models_dir.as_deref(),
         args.model.revision.as_deref(),
     )?;
+    // Before the drafter is resolved and before any tensor- or
+    // pipeline-parallel setup reads the checkpoint (#3217).
+    validate_sensenova_loop_cli_unsupported_options(&args)?;
     // `--draft-model` takes the same path-or-repo-id shapes as `-m`, resolved
     // before the drafter kind is sniffed from its directory. `--revision`
     // belongs to the target and is not applied to it.
@@ -3744,18 +3865,20 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         }
         // Nemotron-Labs-Diffusion decodes autoregressively through the engine
         // below unless the run (or the checkpoint default) asks for block
-        // diffusion, which its own driver runs.
-        if let mlxcel::LoadedModel::NemotronLabsDiffusion(nld_model) = &model
-            && super::generate_nld::resolve_generation_mode(nld_model, &args)?
-                == mlxcel::models::nemotron_labs_diffusion::NldGenerationMode::Diffusion
-        {
-            return super::generate_nld::run_nld_diffusion_generation(
-                nld_model,
-                &args,
-                &tokenizer,
-                &prompt_tokens,
-                &user_prompt,
-            );
+        // diffusion or self-speculative decoding, which its own driver runs.
+        if let mlxcel::LoadedModel::NemotronLabsDiffusion(nld_model) = &model {
+            use mlxcel::models::nemotron_labs_diffusion::NldGenerationMode;
+            let mode = super::generate_nld::resolve_generation_mode(nld_model, &args)?;
+            if mode != NldGenerationMode::Ar {
+                return super::generate_nld::run_nld_generation(
+                    nld_model,
+                    mode,
+                    &args,
+                    &tokenizer,
+                    &prompt_tokens,
+                    &user_prompt,
+                );
+            }
         }
         // Florence-2 is an encoder-decoder (seq2seq) VLM: the decoder
         // cross-attends to cached encoder output over the fused image+prompt
