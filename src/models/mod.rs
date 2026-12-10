@@ -109,6 +109,11 @@ pub mod fp8_ct;
 // `fp8_checkpoint` picks between the two FP8 layouts above for the Qwen3.5
 // loaders, so the config merge and the weight pre-pass are one call each.
 pub mod fp8_checkpoint;
+// `fp8_tensor` covers the per-tensor FP8 layout (E4M3 bytes plus one BF16
+// `.weight_scale_inv` scalar), which is rewrapped into native `mxfp8` without
+// re-encoding a weight byte. Kept separate from `fp8_block` because that path
+// dequantizes a block-scaled tensor and this one must not.
+pub mod fp8_tensor;
 pub mod gated_delta;
 // `ssd_scan` is the float32-hardened chunked Mamba2 SSD scan shared by the
 // hybrid families, so its working set is bounded by a chunk, not the prefill
@@ -160,6 +165,9 @@ pub mod apertus;
 pub mod arcee;
 pub mod baichuan;
 pub mod bailing_hybrid;
+pub(crate) mod bailing_mla;
+#[cfg(test)]
+pub(crate) mod bailing_mla_parity_oracle;
 pub mod bailing_moe;
 pub mod bailing_moe_linear;
 pub mod bailing_moe_v3;
@@ -286,6 +294,9 @@ pub mod longcat_flash_sparse;
 pub mod mamba;
 pub mod mamba2;
 pub mod mellum;
+pub mod mellum_mtp_config;
+pub mod mellum_mtp_drafter;
+pub mod mellum_mtp_target;
 pub mod mimo;
 pub mod mimo_v2;
 pub mod mimo_v2_flash;
@@ -315,6 +326,9 @@ pub mod nanbeige;
 pub mod nanochat;
 pub mod nemotron;
 pub mod nemotron_h;
+pub mod nemotron_h_mtp_config;
+pub mod nemotron_h_mtp_drafter;
+pub mod nemotron_h_mtp_target;
 pub mod nemotron_labs_diffusion;
 pub mod nemotron_nas;
 pub mod nemotron_parse;
@@ -346,6 +360,7 @@ pub mod qwen2_moe;
 pub mod qwen2_vl;
 pub mod qwen3;
 pub mod qwen3_5;
+pub(crate) mod qwen3_5_mhc;
 pub mod qwen3_5_mtp_target;
 pub mod qwen3_embedding;
 pub mod qwen3_moe;
@@ -371,6 +386,7 @@ pub mod recurrent_gemma;
 pub mod ricursive;
 pub mod rwkv7;
 pub mod seed_oss;
+pub mod sensenova_loop;
 pub mod siglip_text;
 pub mod smollm3;
 pub mod solar_open;
@@ -583,6 +599,10 @@ pub use fp8_ct::{
     Fp8CtQuantization, Fp8CtScaleLayout, compressed_tensors_fp8_quantization,
     has_compressed_tensors_fp8_weights, requantize_compressed_tensors_fp8_weights,
 };
+pub use fp8_tensor::{
+    is_per_tensor_fp8_sidecar, merge_per_tensor_fp8_quantization,
+    merge_per_tensor_fp8_quantization_into, per_tensor_fp8_declared, rewrite_per_tensor_fp8,
+};
 /// E4M3 decoder shared with the image-generation FP8 loaders.
 ///
 /// Used by: `fp8_block`, `imagegen::ideogram4::weights`.
@@ -631,6 +651,7 @@ pub enum ModelType {
     Qwen35Moe,         // Qwen 3.5 MoE Hybrid
     Qwen35MoeVLM,      // Qwen 3.5 MoE VLM
     Qwen4ExpVLM,       // Qwen3.8-Flash-Next (qwen4_exp): QSA + hyper-connections + n-gram PLE + MoE
+    SenseNovaLoopVLM,  // SenseNova-Loop (sensenova_loop): looped Qwen 3.5 decoder + mHC
     Gemma,             // Gemma 1
     Gemma2,            // Gemma 2
     Gemma3,            // Gemma 3 (text-only)
@@ -1023,6 +1044,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Qwen35Moe,
     ModelType::Qwen35MoeVLM,
     ModelType::Qwen4ExpVLM,
+    ModelType::SenseNovaLoopVLM,
     ModelType::Gemma,
     ModelType::Gemma2,
     ModelType::Gemma3,
@@ -1332,6 +1354,10 @@ impl ModelType {
             ModelType::Qwen35MoeVLM => ("Qwen 3.5 / 3.6 MoE VLM", "Qwen VLM"),
             ModelType::Qwen4ExpVLM => (
                 "Qwen3.8-Flash-Next VLM (QSA + GatedDeltaNet + n-gram PLE + MoE)",
+                "Qwen VLM",
+            ),
+            ModelType::SenseNovaLoopVLM => (
+                "SenseNova-Loop VLM (looped Qwen 3.5 decoder + mHC routing)",
                 "Qwen VLM",
             ),
 
@@ -1854,6 +1880,7 @@ mod metadata_tests {
             Qwen35Moe,
             Qwen35MoeVLM,
             Qwen4ExpVLM,
+            SenseNovaLoopVLM,
             Gemma,
             Gemma2,
             Gemma3,
@@ -2244,6 +2271,10 @@ mod phimoe_tests;
 #[cfg(test)]
 #[path = "falcon_h1_tests.rs"]
 pub(crate) mod falcon_h1_tests;
+
+#[cfg(test)]
+#[path = "falcon_h1_mup_tests.rs"]
+mod falcon_h1_mup_tests;
 
 #[cfg(test)]
 #[path = "plamo2_tests.rs"]

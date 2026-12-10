@@ -93,6 +93,8 @@ pub mod ple_stats;
 pub mod ple_storage;
 #[path = "qwen4_exp_qsa.rs"]
 mod qsa;
+#[path = "qwen4_exp_quant_advice.rs"]
+pub(crate) mod quant_advice;
 #[path = "qwen4_exp_rollback.rs"]
 pub(crate) mod rollback;
 #[path = "qwen4_exp_sanitize.rs"]
@@ -1235,7 +1237,7 @@ impl Qwen4ExpModel {
         input_ids: &MlxArray,
         seq_id: Option<SequenceId>,
         state: Option<&mut [LayerState]>,
-        chunk: usize,
+        chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let ids_shape = mlxcel_core::array_shape(input_ids);
         self.with_rollback_log(seq_id, RollbackLog::clear);
